@@ -13,3 +13,8 @@ coverage
 
 tsconfig.tsbuildinfo
 src/contracts/consumer/pacts
+
+# Key files
+*.pem
+*.key
+*.pfx
