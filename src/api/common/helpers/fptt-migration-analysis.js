@@ -174,9 +174,7 @@ async function discoverFpttAgreementRecords() {
 }
 
 function collectAgreementGrants(agreement, allGrantsById) {
-  const linkedGrantIds = new Set(
-    (agreement.grants ?? []).map((id) => String(id))
-  )
+  const linkedGrantIds = new Set((agreement.grants ?? []).map(String))
   const grantDetails = []
   const linkageIssues = []
 

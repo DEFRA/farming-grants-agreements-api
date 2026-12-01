@@ -87,6 +87,48 @@ const validateIdentifiersAndApplicant = (version, versionIndex, issues) => {
   )
 }
 
+const validateActionAppliedQuantity = ({
+  appliedFor,
+  basePath,
+  parcelAreaQty,
+  parcelAreaUnit,
+  versionIndex,
+  issues
+}) => {
+  const appliedQty = toFiniteNumber(appliedFor?.quantity)
+  if (appliedQty === null || appliedQty < 0) {
+    pushIssue(
+      issues,
+      `${basePath}.appliedFor.quantity`,
+      'INVALID_QUANTITY',
+      versionIndex
+    )
+  }
+  if (!isNonEmptyString(appliedFor?.unit)) {
+    pushIssue(
+      issues,
+      `${basePath}.appliedFor.unit`,
+      'MISSING_PROPERTY',
+      versionIndex
+    )
+  }
+
+  const comparableHa = appliedFor?.unit === 'ha' && parcelAreaUnit === 'ha'
+  if (
+    comparableHa &&
+    appliedQty !== null &&
+    parcelAreaQty !== null &&
+    appliedQty > parcelAreaQty
+  ) {
+    pushIssue(
+      issues,
+      `${basePath}.appliedFor.quantity`,
+      'QUANTITY_EXCEEDS_PARCEL_AREA',
+      versionIndex
+    )
+  }
+}
+
 const validateParcelAction = ({
   action,
   basePath,
@@ -109,38 +151,14 @@ const validateParcelAction = ({
     )
   }
 
-  const appliedQty = toFiniteNumber(action?.appliedFor?.quantity)
-  if (appliedQty === null || appliedQty < 0) {
-    pushIssue(
-      issues,
-      `${basePath}.appliedFor.quantity`,
-      'INVALID_QUANTITY',
-      versionIndex
-    )
-  }
-  if (!isNonEmptyString(action?.appliedFor?.unit)) {
-    pushIssue(
-      issues,
-      `${basePath}.appliedFor.unit`,
-      'MISSING_PROPERTY',
-      versionIndex
-    )
-  }
-
-  const exceedsArea =
-    appliedQty !== null &&
-    parcelAreaQty !== null &&
-    action?.appliedFor?.unit === 'ha' &&
-    parcelAreaUnit === 'ha' &&
-    appliedQty > parcelAreaQty
-  if (exceedsArea) {
-    pushIssue(
-      issues,
-      `${basePath}.appliedFor.quantity`,
-      'QUANTITY_EXCEEDS_PARCEL_AREA',
-      versionIndex
-    )
-  }
+  validateActionAppliedQuantity({
+    appliedFor: action?.appliedFor,
+    basePath,
+    parcelAreaQty,
+    parcelAreaUnit,
+    versionIndex,
+    issues
+  })
 }
 
 const validateSingleParcel = (parcel, parcelIndex, versionIndex, issues) => {

@@ -337,34 +337,30 @@ const collectClaimIdsFromGrantsAndVersions = (
   })
 }
 
-const validateSingleInvoice = ({
+const validateInvoiceClaimId = ({
   invoice,
-  invoiceIndex,
+  basePath,
   validKnownClaimIds,
+  issues
+}) => {
+  if (parseClaimSequence(invoice.claimId) === null) {
+    pushIssue(issues, `${basePath}.claimId`, 'INVALID_CLAIM_ID')
+    return
+  }
+  if (validKnownClaimIds.size > 0 && !validKnownClaimIds.has(invoice.claimId)) {
+    pushIssue(issues, `${basePath}.claimId`, 'CLAIM_ID_MISMATCH')
+    return
+  }
+  validKnownClaimIds.add(invoice.claimId)
+}
+
+const validateInvoiceRequestNumber = ({
+  parsed,
+  invoice,
+  basePath,
   seenRequestNumbersByClaim,
   issues
 }) => {
-  const basePath = `invoices[${invoiceIndex}]`
-  if (parseClaimSequence(invoice.claimId) === null) {
-    pushIssue(issues, `${basePath}.claimId`, 'INVALID_CLAIM_ID')
-  } else if (
-    validKnownClaimIds.size > 0 &&
-    !validKnownClaimIds.has(invoice.claimId)
-  ) {
-    pushIssue(issues, `${basePath}.claimId`, 'CLAIM_ID_MISMATCH')
-  } else {
-    validKnownClaimIds.add(invoice.claimId)
-  }
-
-  const parsed = parseInvoiceNumber(invoice.invoiceNumber)
-  if (!parsed) {
-    pushIssue(issues, `${basePath}.invoiceNumber`, 'INVALID_INVOICE_NUMBER')
-    return
-  }
-  if (parsed.claimId && invoice.claimId && parsed.claimId !== invoice.claimId) {
-    pushIssue(issues, `${basePath}.invoiceNumber`, 'CLAIM_ID_MISMATCH')
-  }
-
   const scopeKey = parsed.claimId ?? invoice.claimId ?? 'legacy'
   const seenForClaim = seenRequestNumbersByClaim.get(scopeKey) || new Set()
   if (
@@ -379,6 +375,34 @@ const validateSingleInvoice = ({
   }
   seenForClaim.add(parsed.paymentRequestNumber)
   seenRequestNumbersByClaim.set(scopeKey, seenForClaim)
+}
+
+const validateSingleInvoice = ({
+  invoice,
+  invoiceIndex,
+  validKnownClaimIds,
+  seenRequestNumbersByClaim,
+  issues
+}) => {
+  const basePath = `invoices[${invoiceIndex}]`
+  validateInvoiceClaimId({ invoice, basePath, validKnownClaimIds, issues })
+
+  const parsed = parseInvoiceNumber(invoice.invoiceNumber)
+  if (!parsed) {
+    pushIssue(issues, `${basePath}.invoiceNumber`, 'INVALID_INVOICE_NUMBER')
+    return
+  }
+  if (parsed.claimId && invoice.claimId && parsed.claimId !== invoice.claimId) {
+    pushIssue(issues, `${basePath}.invoiceNumber`, 'CLAIM_ID_MISMATCH')
+  }
+
+  validateInvoiceRequestNumber({
+    parsed,
+    invoice,
+    basePath,
+    seenRequestNumbersByClaim,
+    issues
+  })
 }
 
 export const validatePaymentAndClaimIdentities = (
