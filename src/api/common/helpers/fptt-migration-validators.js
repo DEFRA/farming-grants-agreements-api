@@ -6,7 +6,9 @@ const FPTT_AGREEMENT_NUMBER_PATTERN = /^FPTT(\d{9})$/
 const SHEET_ID_PATTERN = /^[A-Z]{2}\d{4}$/
 const PARCEL_ID_PATTERN = /^\d+$/
 const CLAIM_ID_PATTERN = /^R(\d{8})$/
-const INVOICE_NUMBER_PATTERN = /^(R\d{8})-V(\d{3})QX$/
+const INVOICE_V_QUARTER_PATTERN = /^(R\d{8})-V(\d{3})Q([X1-4])$/
+const INVOICE_UNDERSCORE_PATTERN = /^(R\d{8})_(\d+)_Q(\d+)$/
+const INVOICE_FRPS_PATTERN = /^FRPS(\d+)$/
 const ISO_DATE_PREFIX_PATTERN = /^(\d{4})-(\d{2})-(\d{2})/
 const VALID_FPTT_STATUSES = new Set([
   'offered',
@@ -15,10 +17,16 @@ const VALID_FPTT_STATUSES = new Set([
   'cancelled',
   'terminated'
 ])
+const FINALIZED_FPTT_STATUSES = new Set(['accepted', 'terminated'])
+const KNOWN_VERSION_CODES = new Set([
+  'frps-private-beta',
+  'woodland-management-plan'
+])
+const KNOWN_VERSION_SCHEMES = new Set(['SFI', 'WMP'])
 
-export const toOpaqueRecordId = (agreementNumber) => {
+export const toOpaqueRecordId = (identifier) => {
   const digest = createHash('sha256')
-    .update(String(agreementNumber ?? ''))
+    .update(String(identifier ?? ''))
     .digest('hex')
     .slice(0, 8)
   return `fptt-${digest}`
@@ -36,14 +44,35 @@ const parseInvoiceNumber = (invoiceNumber) => {
   if (typeof invoiceNumber !== 'string') {
     return null
   }
-  const match = INVOICE_NUMBER_PATTERN.exec(invoiceNumber)
-  if (!match) {
-    return null
+
+  const vQuarter = INVOICE_V_QUARTER_PATTERN.exec(invoiceNumber)
+  if (vQuarter) {
+    return {
+      format: 'standard',
+      claimId: vQuarter[1],
+      paymentRequestNumber: Number(vQuarter[2])
+    }
   }
-  return {
-    claimId: match[1],
-    paymentRequestNumber: Number(match[2])
+
+  const underscore = INVOICE_UNDERSCORE_PATTERN.exec(invoiceNumber)
+  if (underscore) {
+    return {
+      format: 'legacy_underscore',
+      claimId: underscore[1],
+      paymentRequestNumber: Number(underscore[2])
+    }
   }
+
+  const frps = INVOICE_FRPS_PATTERN.exec(invoiceNumber)
+  if (frps) {
+    return {
+      format: 'legacy_frps',
+      claimId: null,
+      paymentRequestNumber: Number(frps[1])
+    }
+  }
+
+  return null
 }
 
 export const findLargestSafeRange = (agreementNumbers = []) => {
@@ -118,6 +147,17 @@ export const isValidIsoDate = (value) => {
   if (!match) {
     return false
   }
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const calendarDate = new Date(Date.UTC(year, month - 1, day))
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return false
+  }
   const parsed = new Date(value)
   return !Number.isNaN(parsed.getTime())
 }
@@ -146,6 +186,13 @@ const toMapEntries = (value) => {
 const isFpttVersion = (version) =>
   version?.code === 'frps-private-beta' || version?.scheme === 'SFI'
 
+const isValidExactStatus = (status) =>
+  typeof status === 'string' && VALID_FPTT_STATUSES.has(status)
+
+const isFinalizedVersion = (version) =>
+  typeof version?.status === 'string' &&
+  FINALIZED_FPTT_STATUSES.has(version.status)
+
 const pushIssue = (issues, path, reason, versionIndex) => {
   issues.push({
     path,
@@ -163,15 +210,14 @@ const validateCoreVersionFields = (
   if (!isNonEmptyString(version.code)) {
     pushIssue(issues, 'version.code', 'MISSING_PROPERTY', versionIndex)
   }
-  if (!isNonEmptyString(version.clientRef || agreement.clientRef)) {
+  if (!isNonEmptyString(version.clientRef || agreement?.clientRef)) {
     pushIssue(issues, 'version.clientRef', 'MISSING_PROPERTY', versionIndex)
   }
   if (!isNonEmptyString(version.correlationId)) {
     pushIssue(issues, 'version.correlationId', 'MISSING_PROPERTY', versionIndex)
   }
 
-  const status = (version.status || '').toLowerCase()
-  if (!VALID_FPTT_STATUSES.has(status)) {
+  if (!isValidExactStatus(version.status)) {
     pushIssue(issues, 'version.status', 'STATUS_UNMAPPABLE', versionIndex)
   }
 
@@ -182,7 +228,7 @@ const validateCoreVersionFields = (
     pushIssue(issues, 'version.updatedAt', 'INVALID_DATE', versionIndex)
   }
 
-  if (status === 'accepted' && !isValidIsoDate(version.signatureDate)) {
+  if (isFinalizedVersion(version) && !isValidIsoDate(version.signatureDate)) {
     pushIssue(issues, 'version.signatureDate', 'MISSING_PROPERTY', versionIndex)
   }
 }
@@ -384,11 +430,36 @@ const validatePaymentSchedule = (
   }
 
   let instalmentsTotal = 0
+  let previousDateOnly = null
+  const seenDates = new Set()
+
   instalments.forEach((instalment, instIndex) => {
     const basePath = `version.payment.payments[${instIndex}]`
     if (!isValidIsoDate(instalment?.paymentDate)) {
       pushIssue(issues, `${basePath}.paymentDate`, 'INVALID_DATE', versionIndex)
+    } else {
+      const dateOnly = toIsoDateOnly(instalment.paymentDate)
+      if (seenDates.has(dateOnly)) {
+        pushIssue(
+          issues,
+          `${basePath}.paymentDate`,
+          'DUPLICATE_PAYMENT_DATE',
+          versionIndex
+        )
+      } else if (previousDateOnly !== null && dateOnly < previousDateOnly) {
+        pushIssue(
+          issues,
+          `${basePath}.paymentDate`,
+          'PAYMENT_DATE_ORDER_INVALID',
+          versionIndex
+        )
+      } else {
+        // Strictly increasing payment date
+      }
+      seenDates.add(dateOnly)
+      previousDateOnly = dateOnly
     }
+
     if (!isNonNegativeInteger(instalment?.totalPaymentPence)) {
       pushIssue(
         issues,
@@ -485,9 +556,9 @@ const validatePaymentSchedule = (
 }
 
 const validatePaymentData = (version, versionIndex, issues) => {
-  const status = (version.status || '').toLowerCase()
+  const finalized = isFinalizedVersion(version)
   const payment = version.payment
-  if (status !== 'accepted' && !payment) {
+  if (!finalized && !payment) {
     return
   }
 
@@ -496,7 +567,7 @@ const validatePaymentData = (version, versionIndex, issues) => {
     return
   }
 
-  if (status === 'accepted') {
+  if (finalized) {
     const startValid = isValidIsoDate(payment.agreementStartDate)
     const endValid = isValidIsoDate(payment.agreementEndDate)
     if (!startValid) {
@@ -562,7 +633,7 @@ const validatePaymentData = (version, versionIndex, issues) => {
     agreementItemEntries.map(([key]) => String(key))
   )
 
-  if (status === 'accepted') {
+  if (finalized) {
     validatePaymentSchedule(
       payment,
       parcelItemKeys,
@@ -575,39 +646,35 @@ const validatePaymentData = (version, versionIndex, issues) => {
 
 const validatePaymentAndClaimIdentities = (
   grantDetails,
-  fpttVersions,
+  fpttEntries,
   invoices,
   issues
 ) => {
-  const hasAcceptedVersion = fpttVersions.some(
-    (v) => (v.status || '').toLowerCase() === 'accepted'
+  const finalizedEntries = fpttEntries.filter(({ version }) =>
+    isFinalizedVersion(version)
   )
-  if (!hasAcceptedVersion) {
+  if (finalizedEntries.length === 0) {
     return
   }
 
-  if (invoices.length === 0) {
-    pushIssue(issues, 'invoices', 'MISSING_INVOICE')
-  }
-
-  const observedClaimIds = new Set()
+  const validKnownClaimIds = new Set()
 
   grantDetails.forEach((grant) => {
     if (grant.claimId !== undefined && grant.claimId !== null) {
       if (parseClaimSequence(grant.claimId) === null) {
         pushIssue(issues, 'grant.claimId', 'INVALID_CLAIM_ID')
       } else {
-        observedClaimIds.add(grant.claimId)
+        validKnownClaimIds.add(grant.claimId)
       }
     }
   })
 
-  fpttVersions.forEach((version, versionIndex) => {
+  fpttEntries.forEach(({ version, index }) => {
     if (version.claimId !== undefined && version.claimId !== null) {
       if (parseClaimSequence(version.claimId) === null) {
-        pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', versionIndex)
+        pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', index)
       } else {
-        observedClaimIds.add(version.claimId)
+        validKnownClaimIds.add(version.claimId)
       }
     }
     if (
@@ -620,18 +687,24 @@ const validatePaymentAndClaimIdentities = (
         issues,
         'version.originalInvoiceNumber',
         'INVALID_ORIGINAL_INVOICE_NUMBER',
-        versionIndex
+        index
       )
     }
   })
 
-  const seenRequestNumbers = new Set()
+  const seenRequestNumbersByClaim = new Map()
   invoices.forEach((invoice, invoiceIndex) => {
     const basePath = `invoices[${invoiceIndex}]`
-    if (parseClaimSequence(invoice.claimId) === null) {
+    const invoiceClaimValid = parseClaimSequence(invoice.claimId) !== null
+    if (!invoiceClaimValid) {
       pushIssue(issues, `${basePath}.claimId`, 'INVALID_CLAIM_ID')
+    } else if (
+      validKnownClaimIds.size > 0 &&
+      !validKnownClaimIds.has(invoice.claimId)
+    ) {
+      pushIssue(issues, `${basePath}.claimId`, 'CLAIM_ID_MISMATCH')
     } else {
-      observedClaimIds.add(invoice.claimId)
+      validKnownClaimIds.add(invoice.claimId)
     }
 
     const parsedInvoice = parseInvoiceNumber(invoice.invoiceNumber)
@@ -640,12 +713,19 @@ const validatePaymentAndClaimIdentities = (
       return
     }
 
-    if (invoice.claimId && parsedInvoice.claimId !== invoice.claimId) {
+    if (
+      parsedInvoice.claimId &&
+      invoice.claimId &&
+      parsedInvoice.claimId !== invoice.claimId
+    ) {
       pushIssue(issues, `${basePath}.invoiceNumber`, 'CLAIM_ID_MISMATCH')
     }
+
+    const scopeKey = parsedInvoice.claimId ?? invoice.claimId ?? 'legacy'
+    const seenForClaim = seenRequestNumbersByClaim.get(scopeKey) || new Set()
     if (
       parsedInvoice.paymentRequestNumber < 1 ||
-      seenRequestNumbers.has(parsedInvoice.paymentRequestNumber)
+      seenForClaim.has(parsedInvoice.paymentRequestNumber)
     ) {
       pushIssue(
         issues,
@@ -653,39 +733,100 @@ const validatePaymentAndClaimIdentities = (
         'INVALID_PAYMENT_REQUEST_NUMBER'
       )
     }
-    seenRequestNumbers.add(parsedInvoice.paymentRequestNumber)
+    seenForClaim.add(parsedInvoice.paymentRequestNumber)
+    seenRequestNumbersByClaim.set(scopeKey, seenForClaim)
   })
 
-  if (observedClaimIds.size === 0) {
+  if (validKnownClaimIds.size === 0) {
     pushIssue(issues, 'claimId', 'MISSING_CLAIM_ID')
-  } else if (observedClaimIds.size > 1) {
-    pushIssue(issues, 'claimId', 'CLAIM_ID_MISMATCH')
-  } else {
-    // Exactly one consistent claimId across records
   }
 }
 
-const checkVersionOrdering = (versions, issues) => {
-  let previousTimestamp = null
-  versions.forEach((version, index) => {
-    const ts = version.createdAt ? new Date(version.createdAt).getTime() : NaN
-    if (Number.isNaN(ts)) {
-      pushIssue(
-        issues,
-        `versions[${index}].createdAt`,
-        'VERSION_ORDERING_INVALID'
-      )
-      return
-    }
-    if (previousTimestamp !== null && ts < previousTimestamp) {
-      pushIssue(
-        issues,
-        `versions[${index}].createdAt`,
-        'VERSION_ORDERING_INVALID'
-      )
-    }
-    previousTimestamp = ts
+const checkGrantVersionLinksAndOrder = (grantDetails, versions, issues) => {
+  const storedById = new Map(versions.map((v) => [String(v._id), v]))
+  const referencedIds = new Set()
+
+  grantDetails.forEach((grant, grantIndex) => {
+    const grantVersionIds = Array.isArray(grant.versions) ? grant.versions : []
+    const seenInGrant = new Set()
+    let previousTimestamp = null
+
+    grantVersionIds.forEach((rawId, pos) => {
+      const id = String(rawId)
+      if (seenInGrant.has(id)) {
+        pushIssue(
+          issues,
+          `grants[${grantIndex}].versions[${pos}]`,
+          'DUPLICATE_GRANT_VERSION_REF'
+        )
+        return
+      }
+      seenInGrant.add(id)
+      referencedIds.add(id)
+
+      const stored = storedById.get(id)
+      if (!stored) {
+        pushIssue(
+          issues,
+          `grants[${grantIndex}].versions[${pos}]`,
+          'MISSING_STORED_VERSION'
+        )
+        return
+      }
+
+      const ts = stored.createdAt ? new Date(stored.createdAt).getTime() : NaN
+      if (Number.isNaN(ts)) {
+        pushIssue(
+          issues,
+          `grants[${grantIndex}].versions[${pos}].createdAt`,
+          'VERSION_ORDERING_INVALID'
+        )
+        return
+      }
+      if (previousTimestamp !== null && ts < previousTimestamp) {
+        pushIssue(
+          issues,
+          `grants[${grantIndex}].versions[${pos}].createdAt`,
+          'VERSION_ORDERING_INVALID'
+        )
+      }
+      previousTimestamp = ts
+    })
   })
+
+  if (referencedIds.size > 0) {
+    versions.forEach((version, index) => {
+      if (version._id && !referencedIds.has(String(version._id))) {
+        pushIssue(
+          issues,
+          `versions[${index}]`,
+          'VERSION_NOT_IN_GRANT_VERSIONS',
+          index
+        )
+      }
+    })
+  } else {
+    let previousTimestamp = null
+    versions.forEach((version, index) => {
+      const ts = version.createdAt ? new Date(version.createdAt).getTime() : NaN
+      if (Number.isNaN(ts)) {
+        pushIssue(
+          issues,
+          `versions[${index}].createdAt`,
+          'VERSION_ORDERING_INVALID'
+        )
+        return
+      }
+      if (previousTimestamp !== null && ts < previousTimestamp) {
+        pushIssue(
+          issues,
+          `versions[${index}].createdAt`,
+          'VERSION_ORDERING_INVALID'
+        )
+      }
+      previousTimestamp = ts
+    })
+  }
 }
 
 export const summariseVersionTypes = (versions) => {
@@ -693,7 +834,9 @@ export const summariseVersionTypes = (versions) => {
     return 'none'
   }
   const counts = versions.reduce((acc, v) => {
-    const key = `${v.code || 'unknown'}/${v.scheme || 'unknown'}`
+    const code = KNOWN_VERSION_CODES.has(v.code) ? v.code : 'other'
+    const scheme = KNOWN_VERSION_SCHEMES.has(v.scheme) ? v.scheme : 'other'
+    const key = `${code}/${scheme}`
     acc[key] = (acc[key] || 0) + 1
     return acc
   }, {})
@@ -707,7 +850,7 @@ export const summariseVersionStatuses = (versions) => {
     return 'none'
   }
   const counts = versions.reduce((acc, v) => {
-    const key = (v.status || 'unknown').toLowerCase()
+    const key = isValidExactStatus(v.status) ? v.status : 'other'
     acc[key] = (acc[key] || 0) + 1
     return acc
   }, {})
@@ -740,15 +883,22 @@ export const analyzeFpttAgreement = ({
   agreement,
   grantDetails = [],
   versions = [],
-  invoices = []
+  invoices = [],
+  linkageIssues = []
 }) => {
-  const issues = []
-  const recordId = toOpaqueRecordId(agreement.agreementNumber)
+  const issues = [...linkageIssues]
+  const recordId = toOpaqueRecordId(
+    agreement?.agreementNumber ?? agreement?._id ?? 'orphan'
+  )
 
-  if (
+  if (!agreement) {
+    pushIssue(issues, 'agreement', 'MISSING_AGREEMENT')
+  } else if (
     !FPTT_AGREEMENT_NUMBER_PATTERN.test(String(agreement.agreementNumber ?? ''))
   ) {
     pushIssue(issues, 'agreement.agreementNumber', 'INVALID_AGREEMENT_NUMBER')
+  } else {
+    // Valid FPTT agreement number
   }
 
   if (grantDetails.length === 0) {
@@ -761,40 +911,35 @@ export const analyzeFpttAgreement = ({
     return { recordId, issues, versions: [], fpttVersions: [] }
   }
 
-  checkVersionOrdering(versions, issues)
+  checkGrantVersionLinksAndOrder(grantDetails, versions, issues)
 
-  const fpttVersions = []
+  const fpttEntries = []
   versions.forEach((version, index) => {
     if (!isFpttVersion(version)) {
       pushIssue(issues, 'versions', 'NON_FPTT_VERSION_LINKED', index)
       return
     }
-    fpttVersions.push({ version, index })
+    fpttEntries.push({ version, index })
   })
 
-  if (fpttVersions.length === 0) {
+  if (fpttEntries.length === 0) {
     pushIssue(issues, 'versions', 'MISSING_FPTT_VERSIONS')
     return { recordId, issues, versions, fpttVersions: [] }
   }
 
-  fpttVersions.forEach(({ version, index }) => {
+  fpttEntries.forEach(({ version, index }) => {
     validateCoreVersionFields(agreement, version, index, issues)
     validateIdentifiersAndApplicant(version, index, issues)
     validateParcels(version, index, issues)
     validatePaymentData(version, index, issues)
   })
 
-  validatePaymentAndClaimIdentities(
-    grantDetails,
-    fpttVersions.map(({ version }) => version),
-    invoices,
-    issues
-  )
+  validatePaymentAndClaimIdentities(grantDetails, fpttEntries, invoices, issues)
 
   return {
     recordId,
     issues,
     versions,
-    fpttVersions: fpttVersions.map(({ version }) => version)
+    fpttVersions: fpttEntries.map(({ version }) => version)
   }
 }

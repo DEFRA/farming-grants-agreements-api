@@ -50,8 +50,13 @@ export const mongooseDb = {
       }
 
       if (config.get('featureFlags.fpttMigrationAnalysis') === true) {
-        await runFPTTAgreementDataAnalysis()
-        await runFPTTAgreementPDFAnalysis()
+        server.events.on('start', () => {
+          runFPTTAgreementDataAnalysis()
+            .then(() => runFPTTAgreementPDFAnalysis())
+            .catch((err) => {
+              server.logger.error(err, 'Error running FPTT migration analysis:')
+            })
+        })
       }
 
       // eslint-disable-next-line @typescript-eslint/no-misused-promises

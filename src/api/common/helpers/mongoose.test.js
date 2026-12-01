@@ -204,22 +204,35 @@ describe('mongooseDb', () => {
       )
     })
 
-    test('should run FPTT migration analysis when feature flag is enabled', async () => {
+    test('should schedule FPTT migration analysis on server start when feature flag is enabled', async () => {
       configValues['featureFlags.fpttMigrationAnalysis'] = true
 
       /** @type {Server} */
       const server = mockServer
       await mongooseDb.plugin.register(server, mockOptions)
 
+      expect(mockRunFPTTDataAnalysis).not.toHaveBeenCalled()
+      const startCall = mockServer.events.on.mock.calls.find(
+        ([event]) => event === 'start'
+      )
+      expect(startCall).toBeDefined()
+
+      startCall[1]()
+      await new Promise((resolve) => setImmediate(resolve))
+
       expect(mockRunFPTTDataAnalysis).toHaveBeenCalledTimes(1)
       expect(mockRunFPTTPdfAnalysis).toHaveBeenCalledTimes(1)
     })
 
-    test('should not run FPTT migration analysis when feature flag is disabled', async () => {
+    test('should not schedule FPTT migration analysis when feature flag is disabled', async () => {
       /** @type {Server} */
       const server = mockServer
       await mongooseDb.plugin.register(server, mockOptions)
 
+      const startCall = mockServer.events.on.mock.calls.find(
+        ([event]) => event === 'start'
+      )
+      expect(startCall).toBeUndefined()
       expect(mockRunFPTTDataAnalysis).not.toHaveBeenCalled()
       expect(mockRunFPTTPdfAnalysis).not.toHaveBeenCalled()
     })
