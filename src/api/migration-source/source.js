@@ -49,12 +49,32 @@ const requireLinkedAgreement = (grant, agreements) => {
   return agreement.agreementNumber
 }
 
+const findGrantIdsFromVersions = async (code) => {
+  const versions = await versionsModel.collection
+    .find({ code }, { ...bsonReadOptions, projection: { grant: 1 } })
+    .toArray()
+
+  if (versions.some((v) => !v.grant)) {
+    throw Boom.conflict('Version is missing linked grant')
+  }
+
+  return Array.from(
+    new Map(versions.map((v) => [String(v.grant), v.grant])).values()
+  )
+}
+
 const findAgreementNumbersByGrantCode = async (code) => {
+  const versionGrantIds = await findGrantIdsFromVersions(code)
+  const grantFilter =
+    versionGrantIds.length > 0
+      ? { $or: [{ code }, { _id: { $in: versionGrantIds } }] }
+      : { code }
+
   const grants = await grantModel.collection
     .aggregate(
       [
-        { $match: { code } },
-        { $project: { agreementNumber: 1 } },
+        { $match: grantFilter },
+        { $project: { agreementNumber: 1, code: 1 } },
         {
           $lookup: {
             from: 'agreements',
@@ -91,6 +111,7 @@ const findAgreementNumbersByGrantCode = async (code) => {
         {
           $project: {
             agreementNumber: 1,
+            code: 1,
             relatedAgreements: 1
           }
         }
@@ -98,6 +119,10 @@ const findAgreementNumbersByGrantCode = async (code) => {
       bsonReadOptions
     )
     .toArray()
+
+  if (grants.some((grant) => grant.code !== code)) {
+    throw Boom.conflict('Grant code disagrees with linked version code')
+  }
 
   const agreementNumbers = grants.map((grant) =>
     requireLinkedAgreement(grant, grant.relatedAgreements)
@@ -198,7 +223,7 @@ const requireConsistentVersionHistory = (grant) => {
   }
 }
 
-const findOrderedVersions = async (versionIds, grantId) => {
+const findOrderedVersions = async (versionIds, grantId, expectedCode) => {
   const versions = await versionsModel.collection
     .find({ _id: { $in: versionIds }, grant: grantId }, sourceDocumentOptions)
     .toArray()
@@ -211,6 +236,10 @@ const findOrderedVersions = async (versionIds, grantId) => {
     throw Boom.conflict('Agreement version history is incomplete')
   }
 
+  if (orderedVersions.some((version) => version.code !== expectedCode)) {
+    throw Boom.conflict('Agreement contains versions from another grant code')
+  }
+
   return orderedVersions
 }
 
@@ -220,7 +249,7 @@ const findInvoices = (agreementNumber) =>
     .sort({ createdAt: 1, _id: 1 })
     .toArray()
 
-const loadAgreementExportRecord = async (agreementNumber) => {
+const loadAgreementExportRecord = async (agreementNumber, code) => {
   const agreement = await findAgreement(agreementNumber)
   const linkedGrantIds = agreement.grants ?? []
   const grants = await findRelatedGrants(agreementNumber, linkedGrantIds)
@@ -228,7 +257,7 @@ const loadAgreementExportRecord = async (agreementNumber) => {
   requireConsistentVersionHistory(grant)
 
   const [versions, invoices] = await Promise.all([
-    findOrderedVersions(grant.versions, grant._id),
+    findOrderedVersions(grant.versions, grant._id, code),
     findInvoices(agreementNumber)
   ])
 
@@ -247,10 +276,11 @@ export const exportLegacyAgreementsByGrantCode = async (code) => {
     findAgreementNumbersByGrantCode(code)
   ])
 
-  const agreements = []
-  for (const agreementNumber of agreementNumbers) {
-    agreements.push(await loadAgreementExportRecord(agreementNumber))
-  }
+  const agreements = await Promise.all(
+    agreementNumbers.map((agreementNumber) =>
+      loadAgreementExportRecord(agreementNumber, code)
+    )
+  )
 
   return BSON.EJSON.serialize(
     { code, claimIdCounter, agreements },
