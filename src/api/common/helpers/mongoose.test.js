@@ -224,6 +224,27 @@ describe('mongooseDb', () => {
       expect(mockRunFPTTPdfAnalysis).toHaveBeenCalledTimes(1)
     })
 
+    test('should log error if scheduled FPTT migration analysis rejects', async () => {
+      configValues['featureFlags.fpttMigrationAnalysis'] = true
+      const analysisError = new Error('Unexpected rejection')
+      mockRunFPTTDataAnalysis.mockRejectedValueOnce(analysisError)
+
+      /** @type {Server} */
+      const server = mockServer
+      await mongooseDb.plugin.register(server, mockOptions)
+
+      const startCall = mockServer.events.on.mock.calls.find(
+        ([event]) => event === 'start'
+      )
+      startCall[1]()
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        analysisError,
+        'Error running FPTT migration analysis:'
+      )
+    })
+
     test('should not schedule FPTT migration analysis when feature flag is disabled', async () => {
       /** @type {Server} */
       const server = mockServer

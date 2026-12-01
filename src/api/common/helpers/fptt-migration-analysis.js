@@ -4,15 +4,15 @@ import { getRetentionPrefix } from '#~/api/common/helpers/retention-period.js'
 import { createLogger } from '#~/api/common/helpers/logging/logger.js'
 import { config } from '#~/config/index.js'
 import {
-  toOpaqueRecordId,
-  parseClaimSequence,
   findLargestSafeRange,
   isValidIsoDate,
-  summariseVersionTypes,
-  summariseVersionStatuses,
+  parseClaimSequence,
   summariseIssues,
-  analyzeFpttAgreement
-} from '#~/api/common/helpers/fptt-migration-validators.js'
+  summariseVersionStatuses,
+  summariseVersionTypes,
+  toOpaqueRecordId
+} from '#~/api/common/helpers/fptt-migration-primitives.js'
+import { analyzeFpttAgreement } from '#~/api/common/helpers/fptt-migration-validators.js'
 
 const logger = createLogger()
 
@@ -30,42 +30,30 @@ async function ensureMongoConnection() {
 }
 
 async function findMaxObservedClaimSequence() {
+  const claimFilter = { claimId: { $exists: true, $ne: null } }
+  const claimProjection = { projection: { claimId: 1 } }
+  const [invoiceDocs, grantDocs, versionDocs] = await Promise.all([
+    mongoose.connection
+      .collection('invoices')
+      .find(claimFilter, claimProjection)
+      .toArray(),
+    mongoose.connection
+      .collection('grants')
+      .find(claimFilter, claimProjection)
+      .toArray(),
+    mongoose.connection
+      .collection('versions')
+      .find(claimFilter, claimProjection)
+      .toArray()
+  ])
+
   let maxSeq = 0
-  const consider = (claimId) => {
-    const seq = parseClaimSequence(claimId)
+  for (const doc of [...invoiceDocs, ...grantDocs, ...versionDocs]) {
+    const seq = parseClaimSequence(doc.claimId)
     if (seq !== null && seq > maxSeq) {
       maxSeq = seq
     }
   }
-
-  const [invoiceDocs, grantDocs, versionDocs] = await Promise.all([
-    mongoose.connection
-      .collection('invoices')
-      .find(
-        { claimId: { $exists: true, $ne: null } },
-        { projection: { claimId: 1 } }
-      )
-      .toArray(),
-    mongoose.connection
-      .collection('grants')
-      .find(
-        { claimId: { $exists: true, $ne: null } },
-        { projection: { claimId: 1 } }
-      )
-      .toArray(),
-    mongoose.connection
-      .collection('versions')
-      .find(
-        { claimId: { $exists: true, $ne: null } },
-        { projection: { claimId: 1 } }
-      )
-      .toArray()
-  ])
-
-  invoiceDocs.forEach((doc) => consider(doc.claimId))
-  grantDocs.forEach((doc) => consider(doc.claimId))
-  versionDocs.forEach((doc) => consider(doc.claimId))
-
   return maxSeq
 }
 
@@ -96,6 +84,50 @@ const orderVersionsByGrantRefs = (grantDetails, storedVersions) => {
   return ordered
 }
 
+async function loadExtraGrantsAndAgreements({
+  fpttGrants,
+  fpttVersions,
+  fpttPrefixAgreements
+}) {
+  const knownGrantIds = new Set(fpttGrants.map((g) => String(g._id)))
+  const missingGrantIds = fpttVersions
+    .filter((v) => v.grant && !knownGrantIds.has(String(v.grant)))
+    .map((v) => v.grant)
+
+  const extraGrants =
+    missingGrantIds.length > 0
+      ? await mongoose.connection
+          .collection('grants')
+          .find({ _id: { $in: missingGrantIds } })
+          .toArray()
+      : []
+
+  const allGrantsById = new Map(
+    [...fpttGrants, ...extraGrants].map((g) => [String(g._id), g])
+  )
+
+  const knownAgreementNumbers = new Set(
+    fpttPrefixAgreements.map((a) => a.agreementNumber)
+  )
+  const missingAgreementNumbers = Array.from(
+    new Set(
+      Array.from(allGrantsById.values())
+        .map((g) => g.agreementNumber)
+        .filter((num) => num && !knownAgreementNumbers.has(num))
+    )
+  )
+
+  const extraAgreements =
+    missingAgreementNumbers.length > 0
+      ? await mongoose.connection
+          .collection('agreements')
+          .find({ agreementNumber: { $in: missingAgreementNumbers } })
+          .toArray()
+      : []
+
+  return { allGrantsById, extraAgreements }
+}
+
 async function discoverFpttAgreementRecords() {
   const [fpttPrefixAgreements, fpttGrants, fpttVersions] = await Promise.all([
     mongoose.connection
@@ -115,47 +147,9 @@ async function discoverFpttAgreementRecords() {
       .toArray()
   ])
 
-  const grantIdsFromVersions = Array.from(
-    new Set(fpttVersions.filter((v) => v.grant).map((v) => String(v.grant)))
+  const { allGrantsById, extraAgreements } = await loadExtraGrantsAndAgreements(
+    { fpttGrants, fpttVersions, fpttPrefixAgreements }
   )
-  const knownGrantIds = new Set(fpttGrants.map((g) => String(g._id)))
-  const missingGrantObjectIds = fpttVersions
-    .filter((v) => v.grant && !knownGrantIds.has(String(v.grant)))
-    .map((v) => v.grant)
-
-  const extraGrants =
-    missingGrantObjectIds.length > 0
-      ? await mongoose.connection
-          .collection('grants')
-          .find({ _id: { $in: missingGrantObjectIds } })
-          .toArray()
-      : []
-
-  const allGrantsById = new Map(
-    [...fpttGrants, ...extraGrants].map((g) => [String(g._id), g])
-  )
-
-  const agreementNumbersFromGrants = Array.from(
-    new Set(
-      Array.from(allGrantsById.values())
-        .map((g) => g.agreementNumber)
-        .filter(Boolean)
-    )
-  )
-  const knownAgreementNumbers = new Set(
-    fpttPrefixAgreements.map((a) => a.agreementNumber)
-  )
-  const missingAgreementNumbers = agreementNumbersFromGrants.filter(
-    (num) => !knownAgreementNumbers.has(num)
-  )
-
-  const extraAgreements =
-    missingAgreementNumbers.length > 0
-      ? await mongoose.connection
-          .collection('agreements')
-          .find({ agreementNumber: { $in: missingAgreementNumbers } })
-          .toArray()
-      : []
 
   const allAgreements = [...fpttPrefixAgreements, ...extraAgreements].sort(
     (a, b) =>
@@ -163,24 +157,102 @@ async function discoverFpttAgreementRecords() {
         String(b.agreementNumber ?? '')
       )
   )
-
-  const orphanVersions = fpttVersions.filter(
-    (v) => !v.grant || !allGrantsById.has(String(v.grant))
-  )
-
   const agreementsByNumber = new Map(
     allAgreements.map((a) => [a.agreementNumber, a])
-  )
-  const orphanGrants = Array.from(allGrantsById.values()).filter(
-    (g) => !g.agreementNumber || !agreementsByNumber.has(g.agreementNumber)
   )
 
   return {
     allAgreements,
     allGrantsById,
-    orphanGrants,
-    orphanVersions,
-    grantIdsFromVersions
+    orphanGrants: Array.from(allGrantsById.values()).filter(
+      (g) => !g.agreementNumber || !agreementsByNumber.has(g.agreementNumber)
+    ),
+    orphanVersions: fpttVersions.filter(
+      (v) => !v.grant || !allGrantsById.has(String(v.grant))
+    )
+  }
+}
+
+function collectAgreementGrants(agreement, allGrantsById) {
+  const linkedGrantIds = new Set(
+    (agreement.grants ?? []).map((id) => String(id))
+  )
+  const grantDetails = []
+  const linkageIssues = []
+
+  for (const grant of allGrantsById.values()) {
+    const linkedById = linkedGrantIds.has(String(grant._id))
+    const linkedByNumber = grant.agreementNumber === agreement.agreementNumber
+    if (linkedById || linkedByNumber) {
+      grantDetails.push(grant)
+      if (linkedByNumber && !linkedById) {
+        linkageIssues.push({
+          path: 'agreement.grants',
+          reason: 'GRANT_NOT_LINKED_ON_AGREEMENT'
+        })
+      }
+    }
+  }
+
+  return { grantDetails, linkageIssues }
+}
+
+async function analyzeAndLogAgreement(agreement, allGrantsById) {
+  const { grantDetails, linkageIssues } = collectAgreementGrants(
+    agreement,
+    allGrantsById
+  )
+  const grantIds = grantDetails.map((g) => g._id)
+  const [rawVersions, invoices] = await Promise.all([
+    grantIds.length > 0
+      ? mongoose.connection
+          .collection('versions')
+          .find({ grant: { $in: grantIds } })
+          .toArray()
+      : [],
+    mongoose.connection
+      .collection('invoices')
+      .find({ agreementNumber: agreement.agreementNumber })
+      .sort({ createdAt: 1, _id: 1 })
+      .toArray()
+  ])
+
+  const versions = orderVersionsByGrantRefs(grantDetails, rawVersions)
+  const { recordId, issues, fpttVersions } = analyzeFpttAgreement({
+    agreement,
+    grantDetails,
+    versions,
+    invoices,
+    linkageIssues
+  })
+
+  const migration = issues.length === 0 ? 'GOOD' : 'BAD'
+  logger.info(
+    `FPTT_MIGRATION migration=${migration} record=${recordId} versions=${versions.length} fpttVersions=${fpttVersions.length} invoices=${invoices.length} versionTypes=${summariseVersionTypes(versions)} versionStatuses=${summariseVersionStatuses(versions)} issues=${summariseIssues(issues)}`
+  )
+
+  return issues.length === 0
+}
+
+function logOrphanRecords(discovered, stats) {
+  for (const orphanGrant of discovered.orphanGrants) {
+    stats.inspected++
+    stats.failed++
+    const recordId = toOpaqueRecordId(
+      orphanGrant.agreementNumber ?? orphanGrant._id
+    )
+    logger.info(
+      `FPTT_MIGRATION migration=BAD record=${recordId} versions=0 fpttVersions=0 invoices=0 versionTypes=none versionStatuses=none issues=MISSING_AGREEMENT:agreement@agreement`
+    )
+  }
+
+  for (const orphanVersion of discovered.orphanVersions) {
+    stats.inspected++
+    stats.failed++
+    const recordId = toOpaqueRecordId(orphanVersion._id)
+    logger.info(
+      `FPTT_MIGRATION migration=BAD record=${recordId} versions=1 fpttVersions=1 invoices=0 versionTypes=${summariseVersionTypes([orphanVersion])} versionStatuses=${summariseVersionStatuses([orphanVersion])} issues=DANGLING_GRANT_LINK:version.grant@v0`
+    )
   }
 }
 
@@ -209,91 +281,22 @@ export async function runFPTTAgreementDataAnalysis() {
       `FPTT_MIGRATION_ANALYSIS timestamp=${new Date().toISOString()} claimIdCounter=${counterSeq ?? 'missing'} maxObservedClaimSeq=${maxObservedClaimSeq} recommendedClaimSeed=${recommendedClaimSeed} counterConsistent=${counterConsistent}`
     )
 
-    const stats = { inspected: 0, passed: 0, failed: 0 }
-    const agreementNumbers = []
-
-    for (const agreement of discovered.allAgreements) {
-      stats.inspected++
-      agreementNumbers.push(agreement.agreementNumber)
-
-      const linkedGrantIds = new Set(
-        (agreement.grants ?? []).map((id) => String(id))
+    const results = await Promise.all(
+      discovered.allAgreements.map((agreement) =>
+        analyzeAndLogAgreement(agreement, discovered.allGrantsById)
       )
-      const linkageIssues = []
-      const grantDetails = []
+    )
 
-      for (const grant of discovered.allGrantsById.values()) {
-        const linkedById = linkedGrantIds.has(String(grant._id))
-        const linkedByNumber =
-          grant.agreementNumber === agreement.agreementNumber
-        if (linkedById || linkedByNumber) {
-          grantDetails.push(grant)
-          if (linkedByNumber && !linkedById) {
-            linkageIssues.push({
-              path: 'agreement.grants',
-              reason: 'GRANT_NOT_LINKED_ON_AGREEMENT'
-            })
-          }
-        }
-      }
-
-      const grantIds = grantDetails.map((g) => g._id)
-      const [rawVersions, invoices] = await Promise.all([
-        grantIds.length > 0
-          ? mongoose.connection
-              .collection('versions')
-              .find({ grant: { $in: grantIds } })
-              .toArray()
-          : [],
-        mongoose.connection
-          .collection('invoices')
-          .find({ agreementNumber: agreement.agreementNumber })
-          .sort({ createdAt: 1, _id: 1 })
-          .toArray()
-      ])
-
-      const versions = orderVersionsByGrantRefs(grantDetails, rawVersions)
-
-      const { recordId, issues, fpttVersions } = analyzeFpttAgreement({
-        agreement,
-        grantDetails,
-        versions,
-        invoices,
-        linkageIssues
-      })
-
-      const migration = issues.length === 0 ? 'GOOD' : 'BAD'
-      logger.info(
-        `FPTT_MIGRATION migration=${migration} record=${recordId} versions=${versions.length} fpttVersions=${fpttVersions.length} invoices=${invoices.length} versionTypes=${summariseVersionTypes(versions)} versionStatuses=${summariseVersionStatuses(versions)} issues=${summariseIssues(issues)}`
-      )
-
-      if (issues.length === 0) {
-        stats.passed++
-      } else {
-        stats.failed++
-      }
+    const stats = {
+      inspected: results.length,
+      passed: results.filter(Boolean).length,
+      failed: results.filter((passed) => !passed).length
     }
+    logOrphanRecords(discovered, stats)
 
-    for (const orphanGrant of discovered.orphanGrants) {
-      stats.inspected++
-      stats.failed++
-      const recordId = toOpaqueRecordId(
-        orphanGrant.agreementNumber ?? orphanGrant._id
-      )
-      logger.info(
-        `FPTT_MIGRATION migration=BAD record=${recordId} versions=0 fpttVersions=0 invoices=0 versionTypes=none versionStatuses=none issues=MISSING_AGREEMENT:agreement@agreement`
-      )
-    }
-
-    for (const orphanVersion of discovered.orphanVersions) {
-      stats.inspected++
-      stats.failed++
-      const recordId = toOpaqueRecordId(orphanVersion._id)
-      logger.info(
-        `FPTT_MIGRATION migration=BAD record=${recordId} versions=1 fpttVersions=1 invoices=0 versionTypes=${summariseVersionTypes([orphanVersion])} versionStatuses=${summariseVersionStatuses([orphanVersion])} issues=DANGLING_GRANT_LINK:version.grant@v0`
-      )
-    }
-
+    const agreementNumbers = discovered.allAgreements.map(
+      (a) => a.agreementNumber
+    )
     const safeRange = findLargestSafeRange(agreementNumbers)
     const decision = stats.failed === 0 && counterConsistent ? 'GO' : 'NO_GO'
 
@@ -321,7 +324,7 @@ function getCandidateRetentionPrefixes(version) {
     config.get('files.s3.extendedTermPrefix'),
     config.get('files.s3.maximumTermPrefix'),
     ''
-  ].filter((prefix) => prefix !== null && prefix !== undefined)
+  ].filter((prefix) => typeof prefix === 'string')
 
   return {
     expectedPrefix: expectedPrefix ?? 'unknown',
@@ -337,14 +340,40 @@ function getCandidateVersionNumbers(versionIndex, totalVersionsCount) {
   return Array.from(candidates).filter((v) => v >= 1)
 }
 
-async function checkSingleVersionPdf(
+async function probePdfLocation({
+  bucket,
+  agreementId,
+  recordId,
+  candidateVersion,
+  prefix
+}) {
+  const filename = `${agreementId}-${candidateVersion}.pdf`
+  const key = [prefix, agreementId, candidateVersion, filename]
+    .filter(Boolean)
+    .join('/')
+  try {
+    const exists = await checkFileExists({ bucket, key })
+    return {
+      found: exists ? `${prefix || 'root'}:v${candidateVersion}` : null,
+      hadError: false
+    }
+  } catch (err) {
+    logger.error(
+      err,
+      `FPTT_PDF_CHECK status=unreadable record=${recordId} version=${candidateVersion} retentionPrefix=${prefix || 'root'}`
+    )
+    return { found: null, hadError: true }
+  }
+}
+
+async function checkSingleVersionPdf({
   agreementId,
   version,
   versionIndex,
   totalVersionsCount,
   bucket,
   stats
-) {
+}) {
   stats.inspected++
   const recordId = toOpaqueRecordId(agreementId)
   const { expectedPrefix, prefixes } = getCandidateRetentionPrefixes(version)
@@ -353,35 +382,25 @@ async function checkSingleVersionPdf(
     totalVersionsCount
   )
 
-  const foundLocations = []
-  let hadError = false
+  const probes = candidateVersions.flatMap((candidateVersion) =>
+    prefixes.map((prefix) =>
+      probePdfLocation({
+        bucket,
+        agreementId,
+        recordId,
+        candidateVersion,
+        prefix
+      })
+    )
+  )
+  const results = await Promise.all(probes)
 
-  for (const candidateVersion of candidateVersions) {
-    const filename = `${agreementId}-${candidateVersion}.pdf`
-    for (const prefix of prefixes) {
-      const key = [prefix, agreementId, candidateVersion, filename]
-        .filter(Boolean)
-        .join('/')
-      try {
-        const exists = await checkFileExists({ bucket, key })
-        if (exists) {
-          foundLocations.push(`${prefix || 'root'}:v${candidateVersion}`)
-        }
-      } catch (err) {
-        hadError = true
-        logger.error(
-          err,
-          `FPTT_PDF_CHECK status=unreadable record=${recordId} version=${candidateVersion} retentionPrefix=${prefix || 'root'}`
-        )
-      }
-    }
-  }
-
-  if (hadError) {
+  if (results.some((r) => r.hadError)) {
     stats.unreadable++
     return
   }
 
+  const foundLocations = results.map((r) => r.found).filter(Boolean)
   if (foundLocations.length === 0) {
     stats.missing++
     logger.error(
@@ -409,6 +428,37 @@ const isPdfEligibleVersion = (version) =>
     FINALIZED_PDF_STATUSES.has(version.status)) ||
   isValidIsoDate(version?.signatureDate)
 
+async function checkAgreementPdfs(agreement, allGrantsById, bucket, stats) {
+  const { grantDetails } = collectAgreementGrants(agreement, allGrantsById)
+  const grantIds = grantDetails.map((g) => g._id)
+  if (grantIds.length === 0) {
+    return
+  }
+
+  const rawVersions = await mongoose.connection
+    .collection('versions')
+    .find({ grant: { $in: grantIds } })
+    .toArray()
+  const versions = orderVersionsByGrantRefs(grantDetails, rawVersions)
+
+  const eligible = versions
+    .map((version, versionIndex) => ({ version, versionIndex }))
+    .filter(({ version }) => isPdfEligibleVersion(version))
+
+  await Promise.all(
+    eligible.map(({ version, versionIndex }) =>
+      checkSingleVersionPdf({
+        agreementId: agreement.agreementNumber,
+        version,
+        versionIndex,
+        totalVersionsCount: versions.length,
+        bucket,
+        stats
+      })
+    )
+  )
+}
+
 export async function runFPTTAgreementPDFAnalysis() {
   logger.info(`FPTT_PDF_CHECK_START timestamp=${new Date().toISOString()}`)
 
@@ -430,39 +480,11 @@ export async function runFPTTAgreementPDFAnalysis() {
       unreadable: 0
     }
 
-    for (const agreement of discovered.allAgreements) {
-      const linkedGrantIds = new Set(
-        (agreement.grants ?? []).map((id) => String(id))
+    await Promise.all(
+      discovered.allAgreements.map((agreement) =>
+        checkAgreementPdfs(agreement, discovered.allGrantsById, bucket, stats)
       )
-      const grantDetails = Array.from(discovered.allGrantsById.values()).filter(
-        (g) =>
-          linkedGrantIds.has(String(g._id)) ||
-          g.agreementNumber === agreement.agreementNumber
-      )
-      const grantIds = grantDetails.map((g) => g._id)
-      if (grantIds.length === 0) {
-        continue
-      }
-
-      const rawVersions = await mongoose.connection
-        .collection('versions')
-        .find({ grant: { $in: grantIds } })
-        .toArray()
-      const versions = orderVersionsByGrantRefs(grantDetails, rawVersions)
-
-      for (let index = 0; index < versions.length; index++) {
-        if (isPdfEligibleVersion(versions[index])) {
-          await checkSingleVersionPdf(
-            agreement.agreementNumber,
-            versions[index],
-            index,
-            versions.length,
-            bucket,
-            stats
-          )
-        }
-      }
-    }
+    )
 
     logger.info(
       `FPTT_PDF_CHECK_SUMMARY total_checks=${stats.inspected} found=${stats.found} missing=${stats.missing} duplicated=${stats.duplicated} unreadable=${stats.unreadable}`

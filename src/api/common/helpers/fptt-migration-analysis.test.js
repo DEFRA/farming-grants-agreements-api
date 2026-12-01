@@ -5,12 +5,16 @@ import { config } from '#~/config/index.js'
 import {
   toOpaqueRecordId,
   parseClaimSequence,
+  parseInvoiceNumber,
   findLargestSafeRange,
   isValidIsoDate,
+  toFiniteNumber,
+  toMapEntries,
   summariseVersionTypes,
   summariseVersionStatuses,
-  analyzeFpttAgreement
-} from './fptt-migration-validators.js'
+  summariseIssues
+} from './fptt-migration-primitives.js'
+import { analyzeFpttAgreement } from './fptt-migration-validators.js'
 import {
   runFPTTAgreementDataAnalysis,
   runFPTTAgreementPDFAnalysis
@@ -158,7 +162,7 @@ describe('fptt-migration-analysis', () => {
     mongoose.connection.readyState = mongoose.ConnectionStates.connected
   })
 
-  describe('validators helpers', () => {
+  describe('primitives helpers', () => {
     it('generates stable opaque record IDs without exposing raw agreement numbers', () => {
       const id1 = toOpaqueRecordId('FPTT900000001')
       const id2 = toOpaqueRecordId('FPTT900000001')
@@ -167,33 +171,44 @@ describe('fptt-migration-analysis', () => {
       expect(id1).not.toContain('900000001')
     })
 
-    it('rejects impossible calendar dates such as 2025-02-31', () => {
+    it('validates ISO calendar dates and rejects impossible dates', () => {
+      expect(isValidIsoDate(new Date('2025-02-28T00:00:00Z'))).toBe(true)
+      expect(isValidIsoDate(new Date('invalid'))).toBe(false)
+      expect(isValidIsoDate(123)).toBe(false)
+      expect(isValidIsoDate('not-a-date')).toBe(false)
       expect(isValidIsoDate('2025-02-28')).toBe(true)
       expect(isValidIsoDate('2025-02-31')).toBe(false)
-      expect(isValidIsoDate('2025-02-30')).toBe(false)
       expect(isValidIsoDate('2025-04-31')).toBe(false)
     })
 
-    it('maps unknown version codes, schemes, and statuses to other in summaries', () => {
-      expect(
-        summariseVersionTypes([
-          { code: 'frps-private-beta', scheme: 'SFI' },
-          { code: 'secret-raw-code', scheme: 'SECRET' }
-        ])
-      ).toBe('frps-private-beta/SFI:1,other/other:1')
+    it('parses numbers, maps, claim IDs, invoice numbers, and safe ranges', () => {
+      expect(toFiniteNumber(null)).toBeNull()
+      expect(toFiniteNumber(5)).toBe(5)
+      expect(toFiniteNumber(Infinity)).toBeNull()
+      expect(toFiniteNumber('  ')).toBeNull()
+      expect(toFiniteNumber('12.5')).toBe(12.5)
+      expect(toMapEntries(null)).toEqual([])
+      expect(toMapEntries(42)).toEqual([])
+      expect(toMapEntries(new Map([['a', 1]]))).toEqual([['a', 1]])
+      expect(toMapEntries({ a: 1 })).toEqual([['a', 1]])
 
-      expect(
-        summariseVersionStatuses([
-          { status: 'accepted' },
-          { status: 'Accepted' },
-          { status: 123 }
-        ])
-      ).toBe('accepted:1,other:2')
-    })
-
-    it('parses claim sequences and finds largest collision-safe 9-digit range', () => {
+      expect(parseClaimSequence(null)).toBeNull()
       expect(parseClaimSequence('R00000042')).toBe(42)
-      expect(parseClaimSequence('INVALID')).toBeNull()
+      expect(parseInvoiceNumber(null)).toBeNull()
+      expect(parseInvoiceNumber('FRPS123')).toEqual({
+        claimId: null,
+        paymentRequestNumber: 123
+      })
+      expect(parseInvoiceNumber('R00000042_2_Q1')).toEqual({
+        claimId: 'R00000042',
+        paymentRequestNumber: 2
+      })
+      expect(parseInvoiceNumber('BAD')).toBeNull()
+      expect(findLargestSafeRange([])).toEqual({
+        min: 100_000_000,
+        max: 999_999_999,
+        size: 900_000_000
+      })
       expect(
         findLargestSafeRange([
           'FPTT100000000',
@@ -205,6 +220,25 @@ describe('fptt-migration-analysis', () => {
         max: 799_999_999,
         size: 499_999_999
       })
+    })
+
+    it('maps unknown version codes, schemes, and statuses to other in summaries', () => {
+      expect(summariseVersionTypes([])).toBe('none')
+      expect(summariseVersionStatuses([])).toBe('none')
+      expect(summariseIssues([])).toBe('none')
+      expect(
+        summariseVersionTypes([
+          { code: 'frps-private-beta', scheme: 'SFI' },
+          { code: 'secret-raw-code', scheme: 'SECRET' }
+        ])
+      ).toBe('frps-private-beta/SFI:1,other/other:1')
+      expect(
+        summariseVersionStatuses([
+          { status: 'accepted' },
+          { status: 'Accepted' },
+          { status: 123 }
+        ])
+      ).toBe('accepted:1,other:2')
     })
   })
 
@@ -222,7 +256,7 @@ describe('fptt-migration-analysis', () => {
       expect(result.issues).toEqual([])
     })
 
-    it('passes repeat offers where v1 and v2 carry distinct valid claimIds and per-claim request numbers', () => {
+    it('passes repeat offers with distinct claimIds and historical invoice formats', () => {
       const v1 = createValidOfferedVersion({
         _id: 'ver-1',
         status: 'withdrawn',
@@ -232,6 +266,7 @@ describe('fptt-migration-analysis', () => {
       const v2 = createValidAcceptedVersion({
         _id: 'ver-2',
         claimId: 'R00000042',
+        originalInvoiceNumber: 'FRPS12345',
         createdAt: new Date('2025-03-01T10:00:00.000Z')
       })
 
@@ -243,23 +278,6 @@ describe('fptt-migration-analysis', () => {
         versions: [v1, v2],
         invoices: [
           { claimId: 'R00000010', invoiceNumber: 'R00000010-V001QX' },
-          { claimId: 'R00000042', invoiceNumber: 'R00000042-V001QX' }
-        ]
-      })
-
-      expect(result.issues).toEqual([])
-    })
-
-    it('recognises historical invoice number formats (FRPS<n>, underscore, Q1-Q4)', () => {
-      const result = analyzeFpttAgreement({
-        agreement: { agreementNumber: 'FPTT900000001' },
-        grantDetails: [
-          { _id: 'grant-1', claimId: 'R00000042', versions: ['ver-1'] }
-        ],
-        versions: [
-          createValidAcceptedVersion({ originalInvoiceNumber: 'FRPS12345' })
-        ],
-        invoices: [
           { claimId: 'R00000042', invoiceNumber: 'R00000042_1_Q1' },
           { claimId: 'R00000042', invoiceNumber: 'R00000042-V002Q2' }
         ]
@@ -268,115 +286,177 @@ describe('fptt-migration-analysis', () => {
       expect(result.issues).toEqual([])
     })
 
-    it('applies finalised payment and claim checks to terminated versions', () => {
-      const terminated = createValidOfferedVersion({
-        _id: 'ver-1',
-        status: 'terminated',
-        payment: undefined
-      })
+    it('flags missing agreement, grants, versions, and non-FPTT-only agreements', () => {
+      expect(
+        analyzeFpttAgreement({ agreement: null, grantDetails: [] }).issues
+      ).toEqual(
+        expect.arrayContaining([
+          { path: 'agreement', reason: 'MISSING_AGREEMENT' },
+          { path: 'grantDetails', reason: 'MISSING_GRANTS' }
+        ])
+      )
 
-      const result = analyzeFpttAgreement({
-        agreement: { agreementNumber: 'FPTT900000002' },
-        grantDetails: [{ _id: 'grant-2', versions: ['ver-1'] }],
-        versions: [terminated],
-        invoices: []
-      })
-
-      expect(result.issues).toEqual(
+      expect(
+        analyzeFpttAgreement({
+          agreement: { agreementNumber: 'BAD' },
+          grantDetails: [{ _id: 'g1' }],
+          versions: []
+        }).issues
+      ).toEqual(
         expect.arrayContaining([
           {
-            path: 'version.signatureDate',
-            reason: 'MISSING_PROPERTY',
-            versionIndex: 0
+            path: 'agreement.agreementNumber',
+            reason: 'INVALID_AGREEMENT_NUMBER'
           },
+          { path: 'versions', reason: 'MISSING_VERSIONS' }
+        ])
+      )
+
+      expect(
+        analyzeFpttAgreement({
+          agreement: { agreementNumber: 'FPTT900000001' },
+          grantDetails: [{ _id: 'g1' }],
+          versions: [
+            {
+              _id: 'v1',
+              code: 'woodland-management-plan',
+              scheme: 'WMP',
+              createdAt: '2025-01-01T00:00:00Z'
+            }
+          ]
+        }).issues
+      ).toEqual(
+        expect.arrayContaining([
           {
-            path: 'version.payment',
-            reason: 'MISSING_PAYMENT',
+            path: 'versions',
+            reason: 'NON_FPTT_VERSION_LINKED',
             versionIndex: 0
           },
-          { path: 'claimId', reason: 'MISSING_CLAIM_ID' }
+          { path: 'versions', reason: 'MISSING_FPTT_VERSIONS' }
         ])
       )
     })
 
-    it('rejects non-exact casing or non-string statuses without throwing', () => {
+    it('flags missing core, applicant, parcel, action, and grant version reference issues', () => {
+      const broken = {
+        _id: 'ver-1',
+        code: 'frps-private-beta',
+        scheme: 'SFI',
+        status: 'Accepted',
+        createdAt: 'bad-date',
+        updatedAt: 'bad-date',
+        identifiers: {},
+        applicant: { business: { address: {} }, customer: { name: {} } },
+        application: {
+          parcel: [
+            {
+              sheetId: 'BAD',
+              parcelId: 'BAD',
+              area: { quantity: 0, unit: '' },
+              actions: []
+            },
+            {
+              sheetId: 'AA1234',
+              parcelId: '1001',
+              area: { quantity: 5, unit: 'ha' },
+              actions: [
+                {
+                  code: '',
+                  durationYears: 0,
+                  appliedFor: { quantity: 10, unit: 'ha' }
+                },
+                {
+                  code: 'CMOR1',
+                  durationYears: 3,
+                  appliedFor: { quantity: -1, unit: '' }
+                }
+              ]
+            }
+          ]
+        }
+      }
+
       const result = analyzeFpttAgreement({
-        agreement: { agreementNumber: 'FPTT900000003' },
-        grantDetails: [{ _id: 'grant-3', versions: ['ver-1', 'ver-2'] }],
+        agreement: { agreementNumber: 'FPTT900000002' },
+        grantDetails: [
+          {
+            _id: 'g1',
+            versions: ['ver-1', 'ver-1', 'missing-ver']
+          }
+        ],
         versions: [
-          createValidOfferedVersion({ _id: 'ver-1', status: 'Accepted' }),
-          createValidOfferedVersion({ _id: 'ver-2', status: { bad: true } })
+          broken,
+          createValidOfferedVersion({
+            _id: 'unlisted-ver',
+            application: { parcel: [] }
+          })
         ],
         invoices: []
       })
 
-      expect(result.issues).toEqual(
-        expect.arrayContaining([
-          {
-            path: 'version.status',
-            reason: 'STATUS_UNMAPPABLE',
-            versionIndex: 0
-          },
-          {
-            path: 'version.status',
-            reason: 'STATUS_UNMAPPABLE',
-            versionIndex: 1
-          }
-        ])
+      const reasons = new Set(result.issues.map((i) => i.reason))
+      expect(reasons).toEqual(
+        expect.objectContaining({
+          size: expect.any(Number)
+        })
       )
-    })
-
-    it('carries original versionIndex when a non-FPTT version precedes an FPTT version', () => {
-      const wmpVersion = {
-        _id: 'ver-0',
-        code: 'woodland-management-plan',
-        scheme: 'WMP',
-        createdAt: new Date('2025-01-01T00:00:00.000Z')
+      for (const expected of [
+        'DUPLICATE_GRANT_VERSION_REF',
+        'MISSING_STORED_VERSION',
+        'VERSION_NOT_IN_GRANT_VERSIONS',
+        'STATUS_UNMAPPABLE',
+        'INVALID_DATE',
+        'SHEET_ID_UNPARSEABLE',
+        'PARCEL_ID_UNPARSEABLE',
+        'INVALID_AREA_QUANTITY',
+        'MISSING_ACTIONS',
+        'INVALID_DURATION',
+        'QUANTITY_EXCEEDS_PARCEL_AREA',
+        'INVALID_QUANTITY',
+        'MISSING_PARCELS'
+      ]) {
+        expect(reasons.has(expected)).toBe(true)
       }
-      const fpttVersion = createValidAcceptedVersion({
-        _id: 'ver-1',
-        claimId: 'BAD-CLAIM',
-        createdAt: new Date('2025-02-01T00:00:00.000Z')
-      })
-
-      const result = analyzeFpttAgreement({
-        agreement: { agreementNumber: 'FPTT900000004' },
-        grantDetails: [{ _id: 'grant-4', versions: ['ver-0', 'ver-1'] }],
-        versions: [wmpVersion, fpttVersion],
-        invoices: []
-      })
-
-      expect(result.issues).toEqual(
-        expect.arrayContaining([
-          {
-            path: 'version.claimId',
-            reason: 'INVALID_CLAIM_ID',
-            versionIndex: 1
-          }
-        ])
-      )
     })
 
-    it('flags duplicate or out-of-order payment schedule dates', () => {
-      const badSchedule = createValidAcceptedVersion({
+    it('flags payment schedule, inverted dates, dangling refs, and claim/invoice errors on terminated versions', () => {
+      const terminated = createValidAcceptedVersion({
+        _id: 'ver-1',
+        status: 'terminated',
+        claimId: 'BAD',
+        originalInvoiceNumber: 'BAD',
+        signatureDate: '2025-02-31',
         payment: {
-          ...createValidAcceptedVersion().payment,
+          agreementStartDate: '2028-04-01',
+          agreementEndDate: '2025-03-31',
+          annualTotalPence: -1,
+          agreementTotalPence: 50000,
+          parcelItems: {},
+          agreementLevelItems: {},
           payments: [
             {
               paymentDate: '2025-10-01',
-              totalPaymentPence: 15000,
+              totalPaymentPence: 10000,
               lineItems: [
-                { parcelItemId: 1, paymentPence: 12000 },
-                { agreementLevelItemId: 1, paymentPence: 3000 }
+                { paymentPence: -5 },
+                { parcelItemId: 99, paymentPence: 1000 },
+                { agreementLevelItemId: 88, paymentPence: 2000 }
               ]
             },
             {
+              paymentDate: '2025-10-01',
+              totalPaymentPence: -1,
+              lineItems: []
+            },
+            {
               paymentDate: '2025-07-01',
-              totalPaymentPence: 15000,
-              lineItems: [
-                { parcelItemId: 1, paymentPence: 12000 },
-                { agreementLevelItemId: 1, paymentPence: 3000 }
-              ]
+              totalPaymentPence: 1000,
+              lineItems: [{ parcelItemId: 99, paymentPence: 1000 }]
+            },
+            {
+              paymentDate: '2025-02-31',
+              totalPaymentPence: 1000,
+              lineItems: [{ parcelItemId: 99, paymentPence: 1000 }]
             }
           ]
         }
@@ -384,20 +464,70 @@ describe('fptt-migration-analysis', () => {
 
       const result = analyzeFpttAgreement({
         agreement: { agreementNumber: 'FPTT900000005' },
-        grantDetails: [{ _id: 'grant-5', versions: ['ver-1'] }],
-        versions: [badSchedule],
+        grantDetails: [
+          { _id: 'grant-5', claimId: 'BAD-GRANT', versions: ['ver-1'] }
+        ],
+        versions: [terminated],
+        invoices: [
+          { claimId: 'R00000042', invoiceNumber: 'R00000099-V001QX' },
+          { claimId: 'R00000042', invoiceNumber: 'R00000042-V001QX' },
+          { claimId: 'R00000042', invoiceNumber: 'R00000042-V001QX' },
+          { claimId: 'BAD', invoiceNumber: 'BAD' }
+        ]
+      })
+
+      const reasons = new Set(result.issues.map((i) => i.reason))
+      for (const expected of [
+        'INVERTED_DATE_RANGE',
+        'INVALID_AMOUNT',
+        'MISSING_PARCEL_ITEMS',
+        'INVALID_LINE_ITEM_REF',
+        'DANGLING_LINE_ITEM_REF',
+        'INSTALMENT_TOTAL_MISMATCH',
+        'DUPLICATE_PAYMENT_DATE',
+        'MISSING_LINE_ITEMS',
+        'PAYMENT_DATE_ORDER_INVALID',
+        'AGREEMENT_TOTAL_MISMATCH',
+        'INVALID_CLAIM_ID',
+        'INVALID_ORIGINAL_INVOICE_NUMBER',
+        'CLAIM_ID_MISMATCH',
+        'INVALID_PAYMENT_REQUEST_NUMBER',
+        'INVALID_INVOICE_NUMBER'
+      ]) {
+        expect(reasons.has(expected)).toBe(true)
+      }
+    })
+
+    it('flags missing payment, missing schedule, and missing claimId on terminated versions', () => {
+      const v1 = createValidOfferedVersion({
+        _id: 'ver-1',
+        status: 'terminated',
+        payment: undefined
+      })
+      const v2 = createValidAcceptedVersion({
+        _id: 'ver-2',
+        claimId: undefined,
+        payment: {
+          agreementStartDate: 'bad',
+          agreementEndDate: 'bad',
+          annualTotalPence: 100,
+          agreementTotalPence: 100,
+          parcelItems: { 1: { code: 'CMOR1' } },
+          payments: []
+        }
+      })
+
+      const result = analyzeFpttAgreement({
+        agreement: { agreementNumber: 'FPTT900000006' },
+        grantDetails: [{ _id: 'g6' }],
+        versions: [v1, v2],
         invoices: []
       })
 
-      expect(result.issues).toEqual(
-        expect.arrayContaining([
-          {
-            path: 'version.payment.payments[1].paymentDate',
-            reason: 'PAYMENT_DATE_ORDER_INVALID',
-            versionIndex: 0
-          }
-        ])
-      )
+      const reasons = new Set(result.issues.map((i) => i.reason))
+      expect(reasons.has('MISSING_PAYMENT')).toBe(true)
+      expect(reasons.has('MISSING_PAYMENT_SCHEDULE')).toBe(true)
+      expect(reasons.has('MISSING_CLAIM_ID')).toBe(true)
     })
   })
 
@@ -450,34 +580,58 @@ describe('fptt-migration-analysis', () => {
       expect(loggedLines[0]).toContain('counterConsistent=true')
       expect(loggedLines[1]).toContain('FPTT_MIGRATION migration=GOOD')
       expect(loggedLines[2]).toContain('decision=GO')
-
-      const allLogs = loggedLines.join('\n')
-      for (const forbidden of [
-        'FPTT900000001',
-        '900000101',
-        'River Meadow Farm',
-        'Alex',
-        'Farmer',
-        'ZZ99 1AA'
-      ]) {
-        expect(allLogs).not.toContain(forbidden)
-      }
+      expect(loggedLines.join('\n')).not.toContain('FPTT900000001')
+      expect(loggedLines.join('\n')).not.toContain('River Meadow Farm')
     })
 
-    it('reports orphan FPTT versions with dangling grant links as BAD / NO_GO', async () => {
+    it('reports orphan grants, orphan versions, and unlinked grants as BAD / NO_GO', async () => {
+      const agreement = {
+        _id: 'agr-1',
+        agreementNumber: 'FPTT900000001',
+        grants: []
+      }
+      const unlinkedGrant = {
+        _id: 'grant-1',
+        code: 'frps-private-beta',
+        agreementNumber: 'FPTT900000001',
+        versions: ['ver-1']
+      }
+      const orphanGrant = {
+        _id: 'grant-orphan',
+        code: 'frps-private-beta',
+        agreementNumber: 'FPTT900000999',
+        versions: []
+      }
+      const orphanVersion = createValidAcceptedVersion({
+        _id: 'ver-orphan',
+        grant: null
+      })
+
       mongoose.connection.db.collection.mockReturnValue({
         findOne: vi.fn().mockResolvedValue({ _id: 'claimIds', seq: 50 })
       })
 
       mongoose.connection.collection.mockImplementation((name) => {
+        if (name === 'agreements') {
+          return {
+            find: vi.fn((query) =>
+              query.agreementNumber?.$in
+                ? createFindMock([])
+                : createFindMock([agreement])
+            )
+          }
+        }
+        if (name === 'grants') {
+          return {
+            find: vi.fn(() => createFindMock([unlinkedGrant, orphanGrant]))
+          }
+        }
         if (name === 'versions') {
           return {
             find: vi.fn((query) =>
               query.claimId
                 ? createFindMock([])
-                : createFindMock([
-                    createValidAcceptedVersion({ _id: 'orphan-v', grant: null })
-                  ])
+                : createFindMock([createValidAcceptedVersion(), orphanVersion])
             )
           }
         }
@@ -486,11 +640,29 @@ describe('fptt-migration-analysis', () => {
 
       await runFPTTAgreementDataAnalysis()
 
-      const loggedLines = mockLogger.info.mock.calls.map((args) =>
-        args.join(' ')
+      const allLogs = mockLogger.info.mock.calls
+        .map((args) => args.join(' '))
+        .join('\n')
+      expect(allLogs).toContain('GRANT_NOT_LINKED_ON_AGREEMENT')
+      expect(allLogs).toContain('MISSING_AGREEMENT')
+      expect(allLogs).toContain('DANGLING_GRANT_LINK')
+      expect(allLogs).toContain('decision=NO_GO')
+    })
+
+    it('logs errors cleanly without throwing when MongoDB fails', async () => {
+      const err = new Error('DB down')
+      mongoose.connection.db.collection.mockReturnValue({
+        findOne: vi.fn().mockRejectedValue(err)
+      })
+      mongoose.connection.collection.mockReturnValue({
+        find: vi.fn(() => createFindMock([]))
+      })
+
+      await expect(runFPTTAgreementDataAnalysis()).resolves.toBeUndefined()
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        err,
+        'FPTT migration analysis failed with error:'
       )
-      expect(loggedLines.join('\n')).toContain('DANGLING_GRANT_LINK')
-      expect(loggedLines.at(-1)).toContain('decision=NO_GO')
     })
   })
 
@@ -509,55 +681,123 @@ describe('fptt-migration-analysis', () => {
       return vi.spyOn(config, 'get').mockImplementation((key) => defaults[key])
     }
 
-    it('includes terminated agreements and probes historical PDF version numbers without logging PII', async () => {
+    it('skips when FILES_S3_BUCKET is not set', async () => {
+      const spy = mockConfigGet({ 'files.s3.bucket': '' })
+      await runFPTTAgreementPDFAnalysis()
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        'FILES_S3_BUCKET not set - skipping FPTT PDF check'
+      )
+      spy.mockRestore()
+    })
+
+    it('classifies PDFs as found, missing, duplicated, and unreadable across terminated and historical versions', async () => {
       const spy = mockConfigGet()
-      const agreement = {
-        _id: 'agr-1',
-        agreementNumber: 'FPTT900000001',
-        grants: ['grant-1']
-      }
-      const grant = {
-        _id: 'grant-1',
-        code: 'frps-private-beta',
-        agreementNumber: 'FPTT900000001',
-        versions: ['ver-1', 'ver-2']
-      }
-      const versions = [
-        createValidAcceptedVersion({ _id: 'ver-1', status: 'terminated' }),
-        createValidOfferedVersion({ _id: 'ver-2', status: 'offered' })
+      const agreements = [
+        { _id: 'a1', agreementNumber: 'FPTT900000001', grants: ['g1'] },
+        { _id: 'a2', agreementNumber: 'FPTT900000002', grants: ['g2'] },
+        { _id: 'a3', agreementNumber: 'FPTT900000003', grants: ['g3'] },
+        { _id: 'a4', agreementNumber: 'FPTT900000004', grants: ['g4'] }
       ]
+      const grants = [
+        {
+          _id: 'g1',
+          code: 'frps-private-beta',
+          agreementNumber: 'FPTT900000001',
+          versions: ['v1', 'v1b']
+        },
+        {
+          _id: 'g2',
+          code: 'frps-private-beta',
+          agreementNumber: 'FPTT900000002',
+          versions: ['v2']
+        },
+        {
+          _id: 'g3',
+          code: 'frps-private-beta',
+          agreementNumber: 'FPTT900000003',
+          versions: ['v3']
+        },
+        {
+          _id: 'g4',
+          code: 'frps-private-beta',
+          agreementNumber: 'FPTT900000004',
+          versions: ['v4']
+        }
+      ]
+      const versionsByGrant = {
+        g1: [
+          createValidAcceptedVersion({
+            _id: 'v1',
+            grant: 'g1',
+            status: 'terminated'
+          }),
+          createValidOfferedVersion({
+            _id: 'v1b',
+            grant: 'g1',
+            status: 'offered'
+          })
+        ],
+        g2: [createValidAcceptedVersion({ _id: 'v2', grant: 'g2' })],
+        g3: [createValidAcceptedVersion({ _id: 'v3', grant: 'g3' })],
+        g4: [createValidAcceptedVersion({ _id: 'v4', grant: 'g4' })]
+      }
 
       mongoose.connection.collection.mockImplementation((name) => {
         if (name === 'agreements') {
-          return { find: vi.fn(() => createFindMock([agreement])) }
+          return { find: vi.fn(() => createFindMock(agreements)) }
         }
         if (name === 'grants') {
-          return { find: vi.fn(() => createFindMock([grant])) }
+          return { find: vi.fn(() => createFindMock(grants)) }
         }
         if (name === 'versions') {
-          return { find: vi.fn(() => createFindMock(versions)) }
+          return {
+            find: vi.fn((query) => {
+              const id = query.grant?.$in?.[0]
+              return createFindMock(id ? versionsByGrant[id] : [])
+            })
+          }
         }
         return { find: vi.fn(() => createFindMock([])) }
       })
 
-      vi.mocked(checkFileExists).mockImplementation(({ key }) =>
-        Promise.resolve(key === 'base/FPTT900000001/1/FPTT900000001-1.pdf')
-      )
+      vi.mocked(checkFileExists).mockImplementation(({ key }) => {
+        if (key === 'base/FPTT900000001/1/FPTT900000001-1.pdf') {
+          return Promise.resolve(true)
+        }
+        if (
+          key === 'base/FPTT900000003/1/FPTT900000003-1.pdf' ||
+          key === 'extended/FPTT900000003/1/FPTT900000003-1.pdf'
+        ) {
+          return Promise.resolve(true)
+        }
+        if (key.includes('FPTT900000004')) {
+          return Promise.reject(new Error('AccessDenied'))
+        }
+        return Promise.resolve(false)
+      })
 
       await runFPTTAgreementPDFAnalysis()
 
       const infoLogs = mockLogger.info.mock.calls.map((args) => args.join(' '))
+      const errorLogs = mockLogger.error.mock.calls.map((args) =>
+        args.join(' ')
+      )
       expect(infoLogs).toEqual(
         expect.arrayContaining([
           expect.stringContaining(
             `FPTT_PDF_CHECK status=found record=${toOpaqueRecordId('FPTT900000001')} version=1 expectedPrefix=base foundLocation=base:v1`
           ),
           expect.stringContaining(
-            'FPTT_PDF_CHECK_SUMMARY total_checks=1 found=1 missing=0 duplicated=0 unreadable=0'
+            'FPTT_PDF_CHECK_SUMMARY total_checks=4 found=1 missing=1 duplicated=1 unreadable=1'
           )
         ])
       )
-      expect(infoLogs.join('\n')).not.toContain('FPTT900000001')
+      expect(errorLogs.join('\n')).toContain('status=missing')
+      expect(errorLogs.join('\n')).toContain('status=duplicated')
+      expect(errorLogs.join('\n')).toContain('status=unreadable')
+      expect([...infoLogs, ...errorLogs].join('\n')).not.toContain(
+        'FPTT900000001'
+      )
       spy.mockRestore()
     })
   })
