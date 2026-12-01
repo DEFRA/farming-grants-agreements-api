@@ -451,6 +451,12 @@ const config = convict({
       format: STRICT_BOOLEAN_FORMAT,
       default: true,
       env: 'JWT_ENABLED'
+    },
+    fpttMigrationAnalysis: {
+      doc: 'Enable to run FPTT migration analysis',
+      format: STRICT_BOOLEAN_FORMAT,
+      default: true,
+      env: 'FPTT_MIGRATION_ANALYSIS'
     }
   }
 })

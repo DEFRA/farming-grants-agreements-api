@@ -2,6 +2,10 @@ import mongoose from 'mongoose'
 
 import { config } from '#~/config/index.js'
 import { seedDatabase } from './seed-database.js'
+import {
+  runFPTTAgreementDataAnalysis,
+  runFPTTAgreementPDFAnalysis
+} from '#~/api/common/helpers/fptt-migration-analysis.js'
 
 /**
  * @satisfies { import('@hapi/hapi').ServerRegisterPluginObject<*> }
@@ -43,6 +47,11 @@ export const mongooseDb = {
         } catch (err) {
           server.logger.error(err, 'Error seeding database failed:')
         }
+      }
+
+      if (config.get('featureFlags.fpttMigrationAnalysis') === true) {
+        await runFPTTAgreementDataAnalysis()
+        await runFPTTAgreementPDFAnalysis()
       }
 
       // eslint-disable-next-line @typescript-eslint/no-misused-promises

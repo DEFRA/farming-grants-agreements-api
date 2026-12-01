@@ -2,6 +2,10 @@ import { vi } from 'vitest'
 import mongoose from 'mongoose'
 import { config } from '#~/config/index.js'
 import { seedDatabase } from './seed-database.js'
+import {
+  runFPTTAgreementDataAnalysis,
+  runFPTTAgreementPDFAnalysis
+} from './fptt-migration-analysis.js'
 import { mongooseDb } from './mongoose.js'
 
 /** @import { Server } from '@hapi/hapi' */
@@ -55,10 +59,17 @@ vi.mock('./seed-database.js', () => ({
   seedDatabase: vi.fn().mockResolvedValue(undefined)
 }))
 
+vi.mock('./fptt-migration-analysis.js', () => ({
+  runFPTTAgreementDataAnalysis: vi.fn().mockResolvedValue(undefined),
+  runFPTTAgreementPDFAnalysis: vi.fn().mockResolvedValue(undefined)
+}))
+
 // Get the mocked functions with proper typing
 const mockMongoose = vi.mocked(mongoose)
 const mockConfig = vi.mocked(config)
 const mockSeedDatabase = vi.mocked(seedDatabase)
+const mockRunFPTTDataAnalysis = vi.mocked(runFPTTAgreementDataAnalysis)
+const mockRunFPTTPdfAnalysis = vi.mocked(runFPTTAgreementPDFAnalysis)
 
 describe('mongooseDb', () => {
   let mockServer
@@ -91,6 +102,7 @@ describe('mongooseDb', () => {
       mongoUri: mockOptions.mongoUrl,
       mongoDatabase: mockOptions.databaseName,
       'featureFlags.seedDb': false,
+      'featureFlags.fpttMigrationAnalysis': false,
       log: {
         enabled: true,
         level: 'info',
@@ -190,6 +202,26 @@ describe('mongooseDb', () => {
         seedError,
         'Error seeding database failed:'
       )
+    })
+
+    test('should run FPTT migration analysis when feature flag is enabled', async () => {
+      configValues['featureFlags.fpttMigrationAnalysis'] = true
+
+      /** @type {Server} */
+      const server = mockServer
+      await mongooseDb.plugin.register(server, mockOptions)
+
+      expect(mockRunFPTTDataAnalysis).toHaveBeenCalledTimes(1)
+      expect(mockRunFPTTPdfAnalysis).toHaveBeenCalledTimes(1)
+    })
+
+    test('should not run FPTT migration analysis when feature flag is disabled', async () => {
+      /** @type {Server} */
+      const server = mockServer
+      await mongooseDb.plugin.register(server, mockOptions)
+
+      expect(mockRunFPTTDataAnalysis).not.toHaveBeenCalled()
+      expect(mockRunFPTTPdfAnalysis).not.toHaveBeenCalled()
     })
 
     test('should set up server stop event handler', async () => {
