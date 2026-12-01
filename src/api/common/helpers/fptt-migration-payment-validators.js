@@ -298,26 +298,12 @@ export const validatePaymentData = (version, versionIndex, issues) => {
   }
 }
 
-const validateVersionClaimAndOriginalInvoice = ({
+const validateOriginalInvoiceNumber = ({
   version,
   index,
-  validKnownClaimIds,
-  hasValidInvoice,
+  claimSeq,
   issues
 }) => {
-  const hasClaim = version.claimId !== undefined && version.claimId !== null
-  const claimSeq = hasClaim ? parseClaimSequence(version.claimId) : null
-
-  if (hasClaim && claimSeq === null) {
-    pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', index)
-  } else if (claimSeq !== null) {
-    validKnownClaimIds.add(version.claimId)
-  } else if (isFinalizedVersion(version) && !hasValidInvoice) {
-    pushIssue(issues, 'version.claimId', 'MISSING_CLAIM_ID', index)
-  } else {
-    // Non-finalized version without claimId, or finalized with legacy invoice
-  }
-
   if (!version.originalInvoiceNumber) {
     return
   }
@@ -343,6 +329,29 @@ const validateVersionClaimAndOriginalInvoice = ({
       index
     )
   }
+}
+
+const validateVersionClaimAndOriginalInvoice = ({
+  version,
+  index,
+  validKnownClaimIds,
+  hasValidInvoice,
+  issues
+}) => {
+  const hasClaim = version.claimId !== undefined && version.claimId !== null
+  const claimSeq = hasClaim ? parseClaimSequence(version.claimId) : null
+
+  if (hasClaim && claimSeq === null) {
+    pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', index)
+  } else if (claimSeq !== null) {
+    validKnownClaimIds.add(version.claimId)
+  } else if (isFinalizedVersion(version) && !hasValidInvoice) {
+    pushIssue(issues, 'version.claimId', 'MISSING_CLAIM_ID', index)
+  } else {
+    // Non-finalized version without claimId, or finalized with legacy invoice
+  }
+
+  validateOriginalInvoiceNumber({ version, index, claimSeq, issues })
 }
 
 const collectClaimIdsFromGrantsAndVersions = (

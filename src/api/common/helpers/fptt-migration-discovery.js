@@ -14,14 +14,15 @@ export const ensureMongoConnection = async () => {
 }
 
 export const runWithConcurrency = async (items, worker) => {
-  const results = new Array(items.length)
+  const results = Array.from({ length: items.length })
   let nextIndex = 0
 
   const runNext = () => {
     if (nextIndex >= items.length) {
       return Promise.resolve()
     }
-    const current = nextIndex++
+    const current = nextIndex
+    nextIndex += 1
     return Promise.resolve(worker(items[current], current)).then((value) => {
       results[current] = value
       return runNext()
