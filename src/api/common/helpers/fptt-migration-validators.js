@@ -272,6 +272,9 @@ const validateGrantVersionsArray = ({
       pushIssue(issues, basePath, 'MISSING_STORED_VERSION')
       return
     }
+    if (stored.grant && String(stored.grant) !== String(grant._id)) {
+      pushIssue(issues, basePath, 'VERSION_GRANT_MISMATCH')
+    }
     previousTimestamp = checkTimestampMonotonic(
       stored,
       `${basePath}.createdAt`,
@@ -295,32 +298,15 @@ const checkGrantVersionLinksAndOrder = (grantDetails, versions, issues) => {
     })
   )
 
-  const hasAnyGrantVersionsField = grantDetails.some((grant) =>
-    Array.isArray(grant.versions)
-  )
-
-  if (referencedIds.size > 0 || hasAnyGrantVersionsField) {
-    versions.forEach((version, index) => {
-      if (version._id && !referencedIds.has(String(version._id))) {
-        pushIssue(
-          issues,
-          `versions[${index}]`,
-          'VERSION_NOT_IN_GRANT_VERSIONS',
-          index
-        )
-      }
-    })
-    return
-  }
-
-  let previousTimestamp = null
   versions.forEach((version, index) => {
-    previousTimestamp = checkTimestampMonotonic(
-      version,
-      `versions[${index}].createdAt`,
-      previousTimestamp,
-      issues
-    )
+    if (version._id && !referencedIds.has(String(version._id))) {
+      pushIssue(
+        issues,
+        `versions[${index}]`,
+        'VERSION_NOT_IN_GRANT_VERSIONS',
+        index
+      )
+    }
   })
 }
 

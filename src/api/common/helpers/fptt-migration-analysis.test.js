@@ -582,6 +582,37 @@ describe('fptt-migration-analysis', () => {
         ])
       )
     })
+
+    it('supports legacy invoice fallback for finalised version without claimId and flags version-grant mismatch', () => {
+      const legacyFallback = analyzeFpttAgreement({
+        agreement: { agreementNumber: 'FPTT900000009' },
+        grantDetails: [{ _id: 'g9', versions: ['ver-1'] }],
+        versions: [
+          createValidAcceptedVersion({
+            _id: 'ver-1',
+            grant: 'g9',
+            claimId: undefined,
+            originalInvoiceNumber: 'R00000042-V001QX'
+          })
+        ],
+        invoices: [{ claimId: 'R00000042', invoiceNumber: 'R00000042-V001QX' }]
+      })
+      expect(legacyFallback.issues).toEqual([])
+
+      const crossGrant = analyzeFpttAgreement({
+        agreement: { agreementNumber: 'FPTT900000010' },
+        grantDetails: [{ _id: 'g10', versions: ['ver-1'] }],
+        versions: [
+          createValidOfferedVersion({ _id: 'ver-1', grant: 'other-grant' })
+        ],
+        invoices: []
+      })
+      expect(crossGrant.issues).toEqual(
+        expect.arrayContaining([
+          { path: 'grants[0].versions[0]', reason: 'VERSION_GRANT_MISMATCH' }
+        ])
+      )
+    })
   })
 
   describe('runFPTTAgreementDataAnalysis', () => {
@@ -850,6 +881,91 @@ describe('fptt-migration-analysis', () => {
       expect(errorLogs.join('\n')).toContain('status=unreadable')
       expect([...infoLogs, ...errorLogs].join('\n')).not.toContain(
         'FPTT900000001'
+      )
+      spy.mockRestore()
+    })
+
+    it('probes v1 fallback only when a single eligible version exists and suppresses it with multiple eligible versions', async () => {
+      const spy = mockConfigGet()
+      const agreements = [
+        { _id: 'a1', agreementNumber: 'FPTT900000011', grants: ['g1'] },
+        { _id: 'a2', agreementNumber: 'FPTT900000012', grants: ['g2'] }
+      ]
+      const grants = [
+        {
+          _id: 'g1',
+          code: 'frps-private-beta',
+          agreementNumber: 'FPTT900000011',
+          versions: ['v1a', 'v1b']
+        },
+        {
+          _id: 'g2',
+          code: 'frps-private-beta',
+          agreementNumber: 'FPTT900000012',
+          versions: ['v2a', 'v2b']
+        }
+      ]
+      const versionsByGrant = {
+        g1: [
+          createValidOfferedVersion({
+            _id: 'v1a',
+            grant: 'g1',
+            status: 'withdrawn'
+          }),
+          createValidAcceptedVersion({
+            _id: 'v1b',
+            grant: 'g1',
+            status: 'accepted'
+          })
+        ],
+        g2: [
+          createValidAcceptedVersion({
+            _id: 'v2a',
+            grant: 'g2',
+            status: 'terminated'
+          }),
+          createValidAcceptedVersion({
+            _id: 'v2b',
+            grant: 'g2',
+            status: 'accepted'
+          })
+        ]
+      }
+
+      mongoose.connection.collection.mockImplementation((name) => {
+        if (name === 'agreements') {
+          return { find: vi.fn(() => createFindMock(agreements)) }
+        }
+        if (name === 'grants') {
+          return { find: vi.fn(() => createFindMock(grants)) }
+        }
+        if (name === 'versions') {
+          return {
+            find: vi.fn((query) => {
+              const id = query.grant?.$in?.[0]
+              return createFindMock(id ? versionsByGrant[id] : [])
+            })
+          }
+        }
+        return { find: vi.fn(() => createFindMock([])) }
+      })
+
+      vi.mocked(checkFileExists).mockImplementation(({ key }) =>
+        Promise.resolve(
+          key === 'base/FPTT900000011/1/FPTT900000011-1.pdf' ||
+            key === 'base/FPTT900000012/1/FPTT900000012-1.pdf'
+        )
+      )
+
+      await runFPTTAgreementPDFAnalysis()
+
+      const infoLogs = mockLogger.info.mock.calls.map((args) => args.join(' '))
+      expect(infoLogs).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            'FPTT_PDF_CHECK_SUMMARY total_checks=3 found=2 missing=1 duplicated=0 unreadable=0'
+          )
+        ])
       )
       spy.mockRestore()
     })

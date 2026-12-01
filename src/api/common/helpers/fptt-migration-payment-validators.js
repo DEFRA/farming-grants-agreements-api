@@ -301,7 +301,7 @@ export const validatePaymentData = (version, versionIndex, issues) => {
 const validateOriginalInvoiceNumber = ({
   version,
   index,
-  claimSeq,
+  effectiveClaimId,
   issues
 }) => {
   if (!version.originalInvoiceNumber) {
@@ -319,8 +319,8 @@ const validateOriginalInvoiceNumber = ({
   }
   if (
     parsedOriginal.claimId &&
-    claimSeq !== null &&
-    parsedOriginal.claimId !== version.claimId
+    effectiveClaimId &&
+    parsedOriginal.claimId !== effectiveClaimId
   ) {
     pushIssue(
       issues,
@@ -335,7 +335,7 @@ const validateVersionClaimAndOriginalInvoice = ({
   version,
   index,
   validKnownClaimIds,
-  hasValidInvoice,
+  earliestInvoiceClaimId,
   issues
 }) => {
   const hasClaim = version.claimId !== undefined && version.claimId !== null
@@ -345,20 +345,22 @@ const validateVersionClaimAndOriginalInvoice = ({
     pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', index)
   } else if (claimSeq !== null) {
     validKnownClaimIds.add(version.claimId)
-  } else if (isFinalizedVersion(version) && !hasValidInvoice) {
+  } else if (isFinalizedVersion(version) && !earliestInvoiceClaimId) {
     pushIssue(issues, 'version.claimId', 'MISSING_CLAIM_ID', index)
   } else {
     // Non-finalized version without claimId, or finalized with legacy invoice
   }
 
-  validateOriginalInvoiceNumber({ version, index, claimSeq, issues })
+  const effectiveClaimId =
+    claimSeq !== null ? version.claimId : earliestInvoiceClaimId
+  validateOriginalInvoiceNumber({ version, index, effectiveClaimId, issues })
 }
 
 const collectClaimIdsFromGrantsAndVersions = (
   grantDetails,
   fpttEntries,
   validKnownClaimIds,
-  hasValidInvoice,
+  earliestInvoiceClaimId,
   issues
 ) => {
   grantDetails.forEach((grant) => {
@@ -377,7 +379,7 @@ const collectClaimIdsFromGrantsAndVersions = (
       version,
       index,
       validKnownClaimIds,
-      hasValidInvoice,
+      earliestInvoiceClaimId,
       issues
     })
   )
@@ -461,17 +463,18 @@ export const validatePaymentAndClaimIdentities = (
     return
   }
 
-  const hasValidInvoice = invoices.some(
+  const earliestValidInvoice = invoices.find(
     (inv) =>
       parseClaimSequence(inv.claimId) !== null &&
       parseInvoiceNumber(inv.invoiceNumber) !== null
   )
+  const earliestInvoiceClaimId = earliestValidInvoice?.claimId ?? null
   const validKnownClaimIds = new Set()
   collectClaimIdsFromGrantsAndVersions(
     grantDetails,
     fpttEntries,
     validKnownClaimIds,
-    hasValidInvoice,
+    earliestInvoiceClaimId,
     issues
   )
 

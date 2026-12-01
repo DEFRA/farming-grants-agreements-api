@@ -67,15 +67,16 @@ async function loadExtraGrantsAndAgreements({
   fpttPrefixAgreements
 }) {
   const knownGrantIds = new Set(fpttGrants.map((g) => String(g._id)))
-  const missingGrantIds = fpttVersions
-    .filter((v) => v.grant && !knownGrantIds.has(String(v.grant)))
-    .map((v) => v.grant)
+  const candidateGrantIds = [
+    ...fpttVersions.map((v) => v.grant),
+    ...fpttPrefixAgreements.flatMap((a) => a.grants ?? [])
+  ].filter((id) => id && !knownGrantIds.has(String(id)))
 
   const extraGrants =
-    missingGrantIds.length > 0
+    candidateGrantIds.length > 0
       ? await mongoose.connection
           .collection('grants')
-          .find({ _id: { $in: missingGrantIds } })
+          .find({ _id: { $in: candidateGrantIds } })
           .toArray()
       : []
 
@@ -175,8 +176,16 @@ export function collectAgreementGrants(agreement, allGrantsById) {
           reason: 'GRANT_NOT_LINKED_ON_AGREEMENT'
         })
       }
+      if (linkedById && !linkedByNumber) {
+        linkageIssues.push({
+          path: 'grant.agreementNumber',
+          reason: 'GRANT_AGREEMENT_NUMBER_MISMATCH'
+        })
+      }
     }
   }
+
+  grantDetails.sort((a, b) => String(a._id).localeCompare(String(b._id)))
 
   return { grantDetails, linkageIssues }
 }
