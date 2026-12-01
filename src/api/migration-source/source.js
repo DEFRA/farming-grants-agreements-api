@@ -49,10 +49,30 @@ const requireLinkedAgreement = (grant, agreements) => {
   return agreement.agreementNumber
 }
 
+const buildCaseInsensitiveCodeFilter = (code) => ({
+  $expr: {
+    $and: [
+      { $eq: [{ $type: '$code' }, 'string'] },
+      {
+        $eq: [{ $toLower: { $trim: { input: '$code' } } }, code.toLowerCase()]
+      }
+    ]
+  }
+})
+
 const findGrantIdsFromVersions = async (code) => {
   const versions = await versionsModel.collection
-    .find({ code }, { ...bsonReadOptions, projection: { grant: 1 } })
+    .find(buildCaseInsensitiveCodeFilter(code), {
+      ...bsonReadOptions,
+      projection: { grant: 1, code: 1 }
+    })
     .toArray()
+
+  if (versions.some((v) => v.code !== code)) {
+    throw Boom.conflict(
+      'Version code has an unexpected case or whitespace variant'
+    )
+  }
 
   if (versions.some((v) => !v.grant)) {
     throw Boom.conflict('Version is missing linked grant')
@@ -63,14 +83,8 @@ const findGrantIdsFromVersions = async (code) => {
   )
 }
 
-const findAgreementNumbersByGrantCode = async (code) => {
-  const versionGrantIds = await findGrantIdsFromVersions(code)
-  const grantFilter =
-    versionGrantIds.length > 0
-      ? { $or: [{ code }, { _id: { $in: versionGrantIds } }] }
-      : { code }
-
-  const grants = await grantModel.collection
+const findGrantsWithRelatedAgreements = (grantFilter) =>
+  grantModel.collection
     .aggregate(
       [
         { $match: grantFilter },
@@ -119,6 +133,21 @@ const findAgreementNumbersByGrantCode = async (code) => {
       bsonReadOptions
     )
     .toArray()
+
+const findAgreementNumbersByGrantCode = async (code) => {
+  const versionGrantIds = await findGrantIdsFromVersions(code)
+  const codeFilter = buildCaseInsensitiveCodeFilter(code)
+  const grantFilter =
+    versionGrantIds.length > 0
+      ? { $or: [codeFilter, { _id: { $in: versionGrantIds } }] }
+      : codeFilter
+
+  const grants = await findGrantsWithRelatedAgreements(grantFilter)
+
+  const loadedGrantIds = new Set(grants.map((grant) => String(grant._id)))
+  if (versionGrantIds.some((id) => !loadedGrantIds.has(String(id)))) {
+    throw Boom.conflict('Version references a missing grant')
+  }
 
   if (grants.some((grant) => grant.code !== code)) {
     throw Boom.conflict('Grant code disagrees with linked version code')

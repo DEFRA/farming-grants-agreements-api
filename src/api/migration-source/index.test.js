@@ -121,14 +121,25 @@ describe('migration-source route', () => {
       }
     ])
 
-    await invoicesModel.collection.insertOne({
-      _id: new mongoose.Types.ObjectId(),
-      agreementNumber: 'FPTT900000001',
-      invoiceNumber: 'R00000042-V001QX',
-      claimId: 'R00000042',
-      correlationId: 'corr-900000001',
-      createdAt: new Date('2025-03-02T10:00:00.000Z')
-    })
+    // Insert later invoice before earlier invoice to verify deterministic chronological sorting
+    await invoicesModel.collection.insertMany([
+      {
+        _id: new mongoose.Types.ObjectId(),
+        agreementNumber: 'FPTT900000001',
+        invoiceNumber: 'R00000042-V001Q1',
+        claimId: 'R00000042',
+        correlationId: 'corr-900000001-2',
+        createdAt: new Date('2025-06-02T10:00:00.000Z')
+      },
+      {
+        _id: new mongoose.Types.ObjectId(),
+        agreementNumber: 'FPTT900000001',
+        invoiceNumber: 'R00000042-V001QX',
+        claimId: 'R00000042',
+        correlationId: 'corr-900000001-1',
+        createdAt: new Date('2025-03-02T10:00:00.000Z')
+      }
+    ])
 
     const response = await server.inject({
       method: 'GET',
@@ -152,9 +163,10 @@ describe('migration-source route', () => {
       'offered',
       'accepted'
     ])
-    expect(parsed.agreements[0].invoices[0].invoiceNumber).toBe(
-      'R00000042-V001QX'
-    )
+    expect(parsed.agreements[0].invoices.map((i) => i.invoiceNumber)).toEqual([
+      'R00000042-V001QX',
+      'R00000042-V001Q1'
+    ])
   })
 
   it('fails closed with 404 when claimIds counter is missing and 409 when malformed', async () => {
@@ -174,7 +186,7 @@ describe('migration-source route', () => {
     expect(malformed.statusCode).toBe(409)
   })
 
-  it('fails closed with 409 when agreement-grant linkage, version codes, or version history are inconsistent', async () => {
+  it('fails closed with 409 when an agreement contains versions from another grant code', async () => {
     await countersModel.collection.insertOne({ _id: 'claimIds', seq: 1 })
     const grantId = new mongoose.Types.ObjectId()
     const version1Id = new mongoose.Types.ObjectId()
@@ -289,6 +301,183 @@ describe('migration-source route', () => {
       headers: { authorization: `Bearer ${token}` }
     })
     expect(dupHistory.statusCode).toBe(409)
+  })
+
+  it('fails closed with 409 when a matching version has a null or missing grant', async () => {
+    await countersModel.collection.insertOne({ _id: 'claimIds', seq: 1 })
+    await versionsModel.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(),
+      grant: null,
+      code: 'frps-private-beta',
+      notificationMessageId: 'msg-null-grant',
+      status: 'offered'
+    })
+
+    const nullGrant = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(nullGrant.statusCode).toBe(409)
+
+    await versionsModel.collection.deleteMany({})
+    await versionsModel.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(),
+      grant: new mongoose.Types.ObjectId(),
+      code: 'frps-private-beta',
+      notificationMessageId: 'msg-dangling-grant',
+      status: 'offered'
+    })
+
+    const missingGrant = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(missingGrant.statusCode).toBe(409)
+  })
+
+  it('fails closed with 409 when a grant or version code is stored under a case or whitespace variant', async () => {
+    await countersModel.collection.insertOne({ _id: 'claimIds', seq: 1 })
+    const grantId = new mongoose.Types.ObjectId()
+
+    await agreementsModel.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(),
+      agreementNumber: 'FPTT900000006',
+      grants: [grantId]
+    })
+    await grantModel.collection.insertOne({
+      _id: grantId,
+      code: ' FRPS-PRIVATE-BETA ',
+      agreementNumber: 'FPTT900000006',
+      versions: []
+    })
+
+    const grantVariant = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(grantVariant.statusCode).toBe(409)
+
+    await grantModel.collection.updateOne(
+      { _id: grantId },
+      { $set: { code: 'other-grant' } }
+    )
+    const versionId = new mongoose.Types.ObjectId()
+    await grantModel.collection.updateOne(
+      { _id: grantId },
+      { $set: { versions: [versionId] } }
+    )
+    await versionsModel.collection.insertOne({
+      _id: versionId,
+      grant: grantId,
+      code: 'FRPS-PRIVATE-BETA',
+      notificationMessageId: 'msg-case-variant',
+      status: 'offered'
+    })
+
+    const versionVariant = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(versionVariant.statusCode).toBe(409)
+  })
+
+  it('fails closed with 409 on mismatched agreement-grant linkage or multiple grants', async () => {
+    await countersModel.collection.insertOne({ _id: 'claimIds', seq: 1 })
+    const grantId = new mongoose.Types.ObjectId()
+    const extraGrantId = new mongoose.Types.ObjectId()
+
+    await agreementsModel.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(),
+      agreementNumber: 'FPTT900000007',
+      grants: [extraGrantId]
+    })
+    await grantModel.collection.insertOne({
+      _id: grantId,
+      code: 'frps-private-beta',
+      agreementNumber: 'FPTT900000007',
+      versions: []
+    })
+
+    const mismatchedLinkage = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(mismatchedLinkage.statusCode).toBe(409)
+
+    // Fix primary linkage and add an unlinked second grant sharing the same agreementNumber
+    await agreementsModel.collection.updateOne(
+      { agreementNumber: 'FPTT900000007' },
+      { $set: { grants: [grantId] } }
+    )
+    await grantModel.collection.insertOne({
+      _id: extraGrantId,
+      code: 'other-grant',
+      agreementNumber: 'FPTT900000007',
+      clientRef: 'extra-unlinked-grant',
+      versions: []
+    })
+
+    const multipleGrants = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(multipleGrants.statusCode).toBe(409)
+  })
+
+  it('fails closed with 409 when a grant has missing or unlisted versions', async () => {
+    await countersModel.collection.insertOne({ _id: 'claimIds', seq: 1 })
+    const grantId = new mongoose.Types.ObjectId()
+    const versionId = new mongoose.Types.ObjectId()
+    const unlistedVersionId = new mongoose.Types.ObjectId()
+
+    await agreementsModel.collection.insertOne({
+      _id: new mongoose.Types.ObjectId(),
+      agreementNumber: 'FPTT900000008',
+      grants: [grantId]
+    })
+    await grantModel.collection.insertOne({
+      _id: grantId,
+      code: 'frps-private-beta',
+      agreementNumber: 'FPTT900000008',
+      versions: [versionId]
+    })
+
+    const missingVersion = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(missingVersion.statusCode).toBe(409)
+
+    await versionsModel.collection.insertMany([
+      {
+        _id: versionId,
+        grant: grantId,
+        code: 'frps-private-beta',
+        notificationMessageId: 'msg-listed-1',
+        status: 'offered'
+      },
+      {
+        _id: unlistedVersionId,
+        grant: grantId,
+        code: 'frps-private-beta',
+        notificationMessageId: 'msg-unlisted-2',
+        status: 'accepted'
+      }
+    ])
+
+    const unlistedVersion = await server.inject({
+      method: 'GET',
+      url: '/internal/migrations/agreements?code=frps-private-beta',
+      headers: { authorization: `Bearer ${token}` }
+    })
+    expect(unlistedVersion.statusCode).toBe(409)
   })
 })
 

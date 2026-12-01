@@ -163,13 +163,27 @@ git config --global core.autocrlf false
 
 ## API endpoints
 
-| Endpoint              | Description                                                   |
-| :-------------------- | :------------------------------------------------------------ |
-| `GET: /health`        | Health                                                        |
-| `GET: /{agreementId}` | Get an agreement in json format based on agreementId          |
-| `GET: /`              | Get an agreement in json format based on the sbi in the token |
+| Endpoint                                      | Description                                                             |
+| :-------------------------------------------- | :---------------------------------------------------------------------- |
+| `GET: /health`                                | Health                                                                  |
+| `GET: /{agreementId}`                         | Get an agreement in json format based on agreementId                    |
+| `GET: /`                                      | Get an agreement in json format based on the sbi in the token           |
+| `GET: /internal/migrations/agreements?code=…` | Temporary read-only legacy agreement export by grant code (Bearer auth) |
 
-Pass the JWT token in the header as `x-encrypted-auth`.
+Pass the JWT token in the header as `x-encrypted-auth` for standard agreement endpoints.
+
+### Temporary legacy migration export endpoint
+
+`GET /internal/migrations/agreements?code=<grantCode>` is a temporary read-only endpoint used to export legacy agreement data (agreements, grants, versions, invoices, and the `claimIds` counter) in canonical Extended JSON for migration to GAS.
+
+- **Disabled by default**: the route is not registered (returns `404`) unless `MIGRATION_SOURCE_TOKEN_HASH` is configured.
+- **Authentication**: uses `Authorization: Bearer <token>` (not `x-encrypted-auth`). `MIGRATION_SOURCE_TOKEN_HASH` must be the lowercase 64-character hex SHA-256 hash of `<token>`:
+
+  ```bash
+  node -e "console.log(require('crypto').createHash('sha256').update(process.argv[1]).digest('hex'))" "<token>"
+  ```
+
+- **Removal after migration**: unset `MIGRATION_SOURCE_TOKEN_HASH` (or set it to empty) in CDP config to immediately disable the route, then remove the migration-source plugin once migration is complete.
 
 ### Generating a JWT for API calls (scripts/gen-auth-header.js)
 
