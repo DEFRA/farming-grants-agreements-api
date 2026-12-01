@@ -34,10 +34,14 @@ export const runWithConcurrency = async (items, worker) => {
   return results
 }
 
-export const orderVersionsByGrantRefs = (grantDetails, storedVersions) => {
+export const orderIndexedVersionsByGrantRefs = (
+  grantDetails,
+  storedVersions
+) => {
   const byId = new Map(storedVersions.map((v) => [String(v._id), v]))
   const ordered = []
   const seen = new Set()
+  let slotIndex = 0
 
   grantDetails.forEach((grant) => {
     const refs = Array.isArray(grant.versions) ? grant.versions : []
@@ -45,21 +49,31 @@ export const orderVersionsByGrantRefs = (grantDetails, storedVersions) => {
       const id = String(rawId)
       if (!seen.has(id) && byId.has(id)) {
         seen.add(id)
-        ordered.push(byId.get(id))
+        ordered.push({ version: byId.get(id), versionIndex: slotIndex })
       }
+      slotIndex += 1
     })
   })
 
-  storedVersions.forEach((v) => {
+  const sortedStored = [...storedVersions].sort((a, b) =>
+    String(a._id).localeCompare(String(b._id))
+  )
+  sortedStored.forEach((v) => {
     const id = String(v._id)
     if (!seen.has(id)) {
       seen.add(id)
-      ordered.push(v)
+      ordered.push({ version: v, versionIndex: slotIndex })
+      slotIndex += 1
     }
   })
 
   return ordered
 }
+
+export const orderVersionsByGrantRefs = (grantDetails, storedVersions) =>
+  orderIndexedVersionsByGrantRefs(grantDetails, storedVersions).map(
+    ({ version }) => version
+  )
 
 async function loadExtraGrantsAndAgreements({
   fpttGrants,
@@ -103,6 +117,18 @@ async function loadExtraGrantsAndAgreements({
           .toArray()
       : []
 
+  const extraAgreementGrantIds = extraAgreements
+    .flatMap((a) => a.grants ?? [])
+    .filter((id) => id && !allGrantsById.has(String(id)))
+
+  if (extraAgreementGrantIds.length > 0) {
+    const linkedGrants = await mongoose.connection
+      .collection('grants')
+      .find({ _id: { $in: extraAgreementGrantIds } })
+      .toArray()
+    linkedGrants.forEach((g) => allGrantsById.set(String(g._id), g))
+  }
+
   return { allGrantsById, extraAgreements }
 }
 
@@ -121,7 +147,10 @@ export async function discoverFpttAgreementRecords() {
       .toArray(),
     mongoose.connection
       .collection('versions')
-      .find({ $or: [{ code: FPTT_CODE }, { scheme: FPTT_SCHEME }] })
+      .find(
+        { $or: [{ code: FPTT_CODE }, { scheme: FPTT_SCHEME }] },
+        { projection: { grant: 1 } }
+      )
       .toArray()
   ])
 
@@ -151,36 +180,40 @@ export async function discoverFpttAgreementRecords() {
   }
 }
 
+function findLinkageIssue(linkedById, linkedByNumber) {
+  if (linkedByNumber && !linkedById) {
+    return {
+      path: 'agreement.grants',
+      reason: 'GRANT_NOT_LINKED_ON_AGREEMENT'
+    }
+  }
+  if (linkedById && !linkedByNumber) {
+    return {
+      path: 'grant.agreementNumber',
+      reason: 'GRANT_AGREEMENT_NUMBER_MISMATCH'
+    }
+  }
+  return null
+}
+
 export function collectAgreementGrants(agreement, allGrantsById) {
   const linkedGrantIds = new Set((agreement.grants ?? []).map(String))
   const grantDetails = []
-  const linkageIssues = []
-
-  for (const linkedId of linkedGrantIds) {
-    if (!allGrantsById.has(linkedId)) {
-      linkageIssues.push({
-        path: 'agreement.grants',
-        reason: 'DANGLING_GRANT_REF'
-      })
-    }
-  }
+  const linkageIssues = Array.from(linkedGrantIds)
+    .filter((linkedId) => !allGrantsById.has(linkedId))
+    .map(() => ({
+      path: 'agreement.grants',
+      reason: 'DANGLING_GRANT_REF'
+    }))
 
   for (const grant of allGrantsById.values()) {
     const linkedById = linkedGrantIds.has(String(grant._id))
     const linkedByNumber = grant.agreementNumber === agreement.agreementNumber
     if (linkedById || linkedByNumber) {
       grantDetails.push(grant)
-      if (linkedByNumber && !linkedById) {
-        linkageIssues.push({
-          path: 'agreement.grants',
-          reason: 'GRANT_NOT_LINKED_ON_AGREEMENT'
-        })
-      }
-      if (linkedById && !linkedByNumber) {
-        linkageIssues.push({
-          path: 'grant.agreementNumber',
-          reason: 'GRANT_AGREEMENT_NUMBER_MISMATCH'
-        })
+      const issue = findLinkageIssue(linkedById, linkedByNumber)
+      if (issue) {
+        linkageIssues.push(issue)
       }
     }
   }

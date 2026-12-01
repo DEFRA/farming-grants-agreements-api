@@ -7,6 +7,7 @@ import {
   collectAgreementGrants,
   discoverFpttAgreementRecords,
   ensureMongoConnection,
+  orderIndexedVersionsByGrantRefs,
   orderVersionsByGrantRefs,
   runWithConcurrency
 } from '#~/api/common/helpers/fptt-migration-discovery.js'
@@ -306,11 +307,14 @@ async function checkAgreementPdfs(agreement, allGrantsById, bucket, stats) {
     .collection('versions')
     .find({ grant: { $in: grantIds } })
     .toArray()
-  const versions = orderVersionsByGrantRefs(grantDetails, rawVersions)
+  const indexedVersions = orderIndexedVersionsByGrantRefs(
+    grantDetails,
+    rawVersions
+  )
 
-  const eligible = versions
-    .map((version, versionIndex) => ({ version, versionIndex }))
-    .filter(({ version }) => isFpttPdfEligibleVersion(version))
+  const eligible = indexedVersions.filter(({ version }) =>
+    isFpttPdfEligibleVersion(version)
+  )
 
   const allowV1Fallback = eligible.length === 1
 

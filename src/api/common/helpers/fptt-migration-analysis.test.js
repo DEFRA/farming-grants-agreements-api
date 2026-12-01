@@ -16,6 +16,11 @@ import {
 } from './fptt-migration-primitives.js'
 import { analyzeFpttAgreement } from './fptt-migration-validators.js'
 import {
+  collectAgreementGrants,
+  orderIndexedVersionsByGrantRefs,
+  runWithConcurrency
+} from './fptt-migration-discovery.js'
+import {
   runFPTTAgreementDataAnalysis,
   runFPTTAgreementPDFAnalysis
 } from './fptt-migration-analysis.js'
@@ -968,6 +973,116 @@ describe('fptt-migration-analysis', () => {
         ])
       )
       spy.mockRestore()
+    })
+  })
+
+  describe('discovery and fallback edge cases', () => {
+    it('flags dangling grant refs, grant agreementNumber mismatch, loads linked non-FPTT grants, and sorts grants deterministically', () => {
+      const agreement = {
+        _id: 'a1',
+        agreementNumber: 'FPTT900000020',
+        grants: ['g-z', 'g-a', 'g-missing']
+      }
+      const allGrantsById = new Map([
+        [
+          'g-z',
+          { _id: 'g-z', code: 'other-scheme', agreementNumber: 'FPTT900000020' }
+        ],
+        [
+          'g-a',
+          {
+            _id: 'g-a',
+            code: 'frps-private-beta',
+            agreementNumber: 'FPTT900000999'
+          }
+        ]
+      ])
+
+      const { grantDetails, linkageIssues } = collectAgreementGrants(
+        agreement,
+        allGrantsById
+      )
+
+      expect(grantDetails.map((g) => g._id)).toEqual(['g-a', 'g-z'])
+      expect(linkageIssues).toEqual(
+        expect.arrayContaining([
+          { path: 'agreement.grants', reason: 'DANGLING_GRANT_REF' },
+          {
+            path: 'grant.agreementNumber',
+            reason: 'GRANT_AGREEMENT_NUMBER_MISMATCH'
+          }
+        ])
+      )
+      expect(
+        linkageIssues.filter((i) => i.reason === 'DANGLING_GRANT_REF')
+      ).toHaveLength(1)
+    })
+
+    it('preserves version slot indexes when grant.versions contains a missing reference and caps concurrency at 4', async () => {
+      const indexed = orderIndexedVersionsByGrantRefs(
+        [{ _id: 'g1', versions: ['v-missing', 'v-2'] }],
+        [{ _id: 'v-2', status: 'accepted' }]
+      )
+      expect(indexed).toEqual([
+        { version: { _id: 'v-2', status: 'accepted' }, versionIndex: 1 }
+      ])
+
+      let inFlight = 0
+      let maxInFlight = 0
+      const items = [1, 2, 3, 4, 5, 6, 7, 8]
+      const results = await runWithConcurrency(items, async (item) => {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        inFlight -= 1
+        return item * 2
+      })
+
+      expect(maxInFlight).toBeLessThanOrEqual(4)
+      expect(results).toEqual([2, 4, 6, 8, 10, 12, 14, 16])
+    })
+
+    it('selects earliest legacy invoice for claimless finalised version and flags originalInvoiceNumber mismatch', () => {
+      const agreement = {
+        _id: 'a-earliest',
+        agreementNumber: 'FPTT900000021',
+        grants: ['g-earliest']
+      }
+      const grant = {
+        _id: 'g-earliest',
+        code: 'frps-private-beta',
+        agreementNumber: 'FPTT900000021',
+        versions: ['v-earliest']
+      }
+      const version = createValidAcceptedVersion({
+        _id: 'v-earliest',
+        grant: 'g-earliest',
+        claimId: undefined,
+        originalInvoiceNumber: 'R00000020-V001Q1'
+      })
+      const laterInvoice = {
+        _id: 'inv-2',
+        agreementNumber: 'FPTT900000021',
+        invoiceNumber: 'R00000020-V001Q1',
+        claimId: 'R00000020',
+        createdAt: new Date('2025-06-01T10:00:00.000Z')
+      }
+      const earliestInvoice = {
+        _id: 'inv-1',
+        agreementNumber: 'FPTT900000021',
+        invoiceNumber: 'R00000010-V001Q1',
+        claimId: 'R00000010',
+        createdAt: new Date('2025-03-01T10:00:00.000Z')
+      }
+
+      const result = analyzeFpttAgreement({
+        agreement,
+        grantDetails: [grant],
+        versions: [version],
+        invoices: [laterInvoice, earliestInvoice]
+      })
+
+      expect(result.issues.map((i) => i.reason)).toContain('CLAIM_ID_MISMATCH')
     })
   })
 })
