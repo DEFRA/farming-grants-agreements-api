@@ -529,6 +529,59 @@ describe('fptt-migration-analysis', () => {
       expect(reasons.has('MISSING_PAYMENT_SCHEDULE')).toBe(true)
       expect(reasons.has('MISSING_CLAIM_ID')).toBe(true)
     })
+
+    it('flags descending dates in grant.versions order, empty grant.versions, mismatched originalInvoiceNumber, and preserves original versionIndex', () => {
+      const wmpVersion = {
+        _id: 'ver-0',
+        code: 'woodland-management-plan',
+        scheme: 'WMP',
+        createdAt: new Date('2025-05-01T00:00:00.000Z')
+      }
+      const fpttVersion = createValidAcceptedVersion({
+        _id: 'ver-1',
+        claimId: 'R00000042',
+        originalInvoiceNumber: 'R00000099-V001QX',
+        createdAt: new Date('2025-04-01T00:00:00.000Z')
+      })
+
+      const orderedResult = analyzeFpttAgreement({
+        agreement: { agreementNumber: 'FPTT900000007' },
+        grantDetails: [{ _id: 'g7', versions: ['ver-0', 'ver-1'] }],
+        versions: [wmpVersion, fpttVersion],
+        invoices: []
+      })
+
+      expect(orderedResult.issues).toEqual(
+        expect.arrayContaining([
+          {
+            path: 'grants[0].versions[1].createdAt',
+            reason: 'VERSION_ORDERING_INVALID'
+          },
+          {
+            path: 'version.originalInvoiceNumber',
+            reason: 'CLAIM_ID_MISMATCH',
+            versionIndex: 1
+          }
+        ])
+      )
+
+      const emptyGrantVersions = analyzeFpttAgreement({
+        agreement: { agreementNumber: 'FPTT900000008' },
+        grantDetails: [{ _id: 'g8', versions: [] }],
+        versions: [createValidOfferedVersion({ _id: 'ver-1' })],
+        invoices: []
+      })
+
+      expect(emptyGrantVersions.issues).toEqual(
+        expect.arrayContaining([
+          {
+            path: 'versions[0]',
+            reason: 'VERSION_NOT_IN_GRANT_VERSIONS',
+            versionIndex: 0
+          }
+        ])
+      )
+    })
   })
 
   describe('runFPTTAgreementDataAnalysis', () => {

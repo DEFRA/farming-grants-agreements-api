@@ -295,7 +295,11 @@ const checkGrantVersionLinksAndOrder = (grantDetails, versions, issues) => {
     })
   )
 
-  if (referencedIds.size > 0) {
+  const hasAnyGrantVersionsField = grantDetails.some((grant) =>
+    Array.isArray(grant.versions)
+  )
+
+  if (referencedIds.size > 0 || hasAnyGrantVersionsField) {
     versions.forEach((version, index) => {
       if (version._id && !referencedIds.has(String(version._id))) {
         pushIssue(

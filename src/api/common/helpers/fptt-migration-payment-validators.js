@@ -298,10 +298,58 @@ export const validatePaymentData = (version, versionIndex, issues) => {
   }
 }
 
+const validateVersionClaimAndOriginalInvoice = ({
+  version,
+  index,
+  validKnownClaimIds,
+  hasValidInvoice,
+  issues
+}) => {
+  const hasClaim = version.claimId !== undefined && version.claimId !== null
+  const claimSeq = hasClaim ? parseClaimSequence(version.claimId) : null
+
+  if (hasClaim && claimSeq === null) {
+    pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', index)
+  } else if (claimSeq !== null) {
+    validKnownClaimIds.add(version.claimId)
+  } else if (isFinalizedVersion(version) && !hasValidInvoice) {
+    pushIssue(issues, 'version.claimId', 'MISSING_CLAIM_ID', index)
+  } else {
+    // Non-finalized version without claimId, or finalized with legacy invoice
+  }
+
+  if (!version.originalInvoiceNumber) {
+    return
+  }
+  const parsedOriginal = parseInvoiceNumber(version.originalInvoiceNumber)
+  if (!parsedOriginal) {
+    pushIssue(
+      issues,
+      'version.originalInvoiceNumber',
+      'INVALID_ORIGINAL_INVOICE_NUMBER',
+      index
+    )
+    return
+  }
+  if (
+    parsedOriginal.claimId &&
+    claimSeq !== null &&
+    parsedOriginal.claimId !== version.claimId
+  ) {
+    pushIssue(
+      issues,
+      'version.originalInvoiceNumber',
+      'CLAIM_ID_MISMATCH',
+      index
+    )
+  }
+}
+
 const collectClaimIdsFromGrantsAndVersions = (
   grantDetails,
   fpttEntries,
   validKnownClaimIds,
+  hasValidInvoice,
   issues
 ) => {
   grantDetails.forEach((grant) => {
@@ -315,26 +363,15 @@ const collectClaimIdsFromGrantsAndVersions = (
     }
   })
 
-  fpttEntries.forEach(({ version, index }) => {
-    if (version.claimId !== undefined && version.claimId !== null) {
-      if (parseClaimSequence(version.claimId) === null) {
-        pushIssue(issues, 'version.claimId', 'INVALID_CLAIM_ID', index)
-      } else {
-        validKnownClaimIds.add(version.claimId)
-      }
-    }
-    if (
-      version.originalInvoiceNumber &&
-      parseInvoiceNumber(version.originalInvoiceNumber) === null
-    ) {
-      pushIssue(
-        issues,
-        'version.originalInvoiceNumber',
-        'INVALID_ORIGINAL_INVOICE_NUMBER',
-        index
-      )
-    }
-  })
+  fpttEntries.forEach(({ version, index }) =>
+    validateVersionClaimAndOriginalInvoice({
+      version,
+      index,
+      validKnownClaimIds,
+      hasValidInvoice,
+      issues
+    })
+  )
 }
 
 const validateInvoiceClaimId = ({
@@ -415,11 +452,17 @@ export const validatePaymentAndClaimIdentities = (
     return
   }
 
+  const hasValidInvoice = invoices.some(
+    (inv) =>
+      parseClaimSequence(inv.claimId) !== null &&
+      parseInvoiceNumber(inv.invoiceNumber) !== null
+  )
   const validKnownClaimIds = new Set()
   collectClaimIdsFromGrantsAndVersions(
     grantDetails,
     fpttEntries,
     validKnownClaimIds,
+    hasValidInvoice,
     issues
   )
 
