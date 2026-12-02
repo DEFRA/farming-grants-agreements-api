@@ -168,6 +168,40 @@ describe('GET /internal/migrations/agreements', () => {
     )
   })
 
+  it('rejects a grant with no version history', async () => {
+    await insertAgreement({ agreementNumber: 'FPTT000000005' })
+    await grantModel.collection.updateOne(
+      { agreementNumber: 'FPTT000000005' },
+      { $set: { versions: [] } }
+    )
+
+    const response = await get(server)
+
+    expect(response.statusCode).toBe(409)
+    expect(JSON.parse(response.payload).errorMessage).toBe(
+      'FPTT000000005: version history incomplete'
+    )
+  })
+
+  it('rejects a listed version that belongs to another grant', async () => {
+    await insertAgreement({ agreementNumber: 'FPTT000000006' })
+    const other = await insertAgreement({
+      agreementNumber: 'WMP000000002',
+      grantCode: 'woodland'
+    })
+    await grantModel.collection.updateOne(
+      { agreementNumber: 'FPTT000000006' },
+      { $set: { versions: other.versionIds } }
+    )
+
+    const response = await get(server)
+
+    expect(response.statusCode).toBe(409)
+    expect(JSON.parse(response.payload).errorMessage).toBe(
+      'FPTT000000006: version history incomplete'
+    )
+  })
+
   it('rejects a grant without its agreement', async () => {
     await insertAgreement({ agreementNumber: 'FPTT000000004' })
     await agreementsModel.deleteMany({ agreementNumber: 'FPTT000000004' })
