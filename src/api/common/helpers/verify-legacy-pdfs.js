@@ -12,7 +12,13 @@ const FPTT_CODE = 'frps-private-beta'
 // A terminated version was accepted first, so it has a PDF too
 const STATUSES_WITH_PDF = new Set(['accepted', 'terminated'])
 const REQUEST_TIMEOUT_MS = 30_000
-const RUN_BUDGET_MS = 5 * 60_000
+const RUN_BUDGET_MS = 300_000 // 5 minutes
+const SUMMARY_KEYS = {
+  FOUND: 'found',
+  MISSING: 'missing',
+  ACCESS_DENIED: 'accessDenied',
+  ERROR: 'errors'
+}
 const RULE =
   'one expected PDF per frps-private-beta agreement with an accepted or terminated version; ' +
   'version number = 1-based position of the latest such version, ordered by createdAt; ' +
@@ -99,6 +105,70 @@ const notFoundResult = (failure) => ({
 })
 
 /**
+ * Run fn on each item one after another (never in parallel), so only one S3
+ * call is in flight at a time within the run's time budget.
+ * @template T
+ * @param {T[]} items
+ * @param {(item: T) => Promise<void>} fn
+ */
+const inSequence = (items, fn) =>
+  items.reduce((chain, item) => chain.then(() => fn(item)), Promise.resolve())
+
+/**
+ * HeadObject one key. Resolves to the FOUND result, or to the failure to keep
+ * (null when the key is simply missing).
+ */
+const headPdf = async ({
+  bucket,
+  agreementNumber,
+  candidate,
+  prefix,
+  deadline
+}) => {
+  const key = [
+    prefix,
+    agreementNumber,
+    candidate,
+    `${agreementNumber}-${candidate}.pdf`
+  ].join('/')
+  try {
+    const head = await withTimeout(deadline, (options) =>
+      headObject({ bucket, key }, options)
+    )
+    return {
+      found: {
+        reason: 'FOUND',
+        prefix,
+        foundVersion: candidate,
+        size: head?.ContentLength ?? null,
+        lastModified: head?.LastModified?.toISOString?.() ?? null
+      }
+    }
+  } catch (err) {
+    const reason = reasonForError(err)
+    return {
+      failure:
+        reason === 'MISSING'
+          ? null
+          : { reason, errorName: err?.name ?? 'Error' }
+    }
+  }
+}
+
+/**
+ * Try each attempt in order and stop at the first PDF found, keeping the first
+ * ACCESS_DENIED or ERROR in case none is found.
+ */
+const firstFound = async (attempts, failure = null) => {
+  if (attempts.length === 0) {
+    return notFoundResult(failure)
+  }
+  const [attempt, ...rest] = attempts
+  const outcome = await headPdf(attempt)
+  return outcome.found ?? firstFound(rest, failure ?? outcome.failure)
+}
+
+/**
  * HeadObject the PDF for the accepted version number under each retention
  * prefix, then for the agreement's other version numbers, and stop at the
  * first one found.
@@ -109,7 +179,7 @@ const notFoundResult = (failure) => ({
  * @param {number} params.versionCount
  * @param {number} params.deadline
  */
-const checkAgreement = async ({
+const checkAgreement = ({
   bucket,
   agreementNumber,
   version,
@@ -119,38 +189,16 @@ const checkAgreement = async ({
   const others = Array.from({ length: versionCount }, (_v, i) => i + 1).filter(
     (n) => n !== version
   )
-  let failure = null
-
-  for (const candidate of [version, ...others]) {
-    for (const prefix of getPrefixes()) {
-      const key = [
-        prefix,
-        agreementNumber,
-        candidate,
-        `${agreementNumber}-${candidate}.pdf`
-      ].join('/')
-      try {
-        const head = await withTimeout(deadline, (options) =>
-          headObject({ bucket, key }, options)
-        )
-        return {
-          reason: 'FOUND',
-          prefix,
-          foundVersion: candidate,
-          size: head?.ContentLength ?? null,
-          lastModified: head?.LastModified?.toISOString?.() ?? null
-        }
-      } catch (err) {
-        const reason = reasonForError(err)
-        // Keep the first ACCESS_DENIED or ERROR, but carry on looking
-        if (reason !== 'MISSING') {
-          failure ??= { reason, errorName: err?.name ?? 'Error' }
-        }
-      }
-    }
-  }
-
-  return notFoundResult(failure)
+  const attempts = [version, ...others].flatMap((candidate) =>
+    getPrefixes().map((prefix) => ({
+      bucket,
+      agreementNumber,
+      candidate,
+      prefix,
+      deadline
+    }))
+  )
+  return firstFound(attempts)
 }
 
 /**
@@ -169,6 +217,39 @@ const checkBucket = async (bucket, deadline) => {
         ? 'NOT_FOUND'
         : reasonForError(err)
     return { result, errorName: err?.name ?? 'Error' }
+  }
+}
+
+/**
+ * The agreement's expected PDF: its latest accepted or terminated version, or
+ * null if it has none.
+ */
+const findExpectedPdf = async (grant) => {
+  const versions = await versionsModel
+    .find({ grant: grant._id })
+    .sort({ createdAt: 1, _id: 1 })
+    .select('status')
+    .lean()
+
+  const acceptedIndex = versions.findLastIndex((v) =>
+    STATUSES_WITH_PDF.has(v.status)
+  )
+  if (acceptedIndex === -1) {
+    return null
+  }
+  return {
+    agreementNumber: grant.agreementNumber,
+    version: acceptedIndex + 1,
+    versionCount: versions.length,
+    status: versions[acceptedIndex].status
+  }
+}
+
+const addToSummary = (summary, result, version) => {
+  summary.expected++
+  summary[SUMMARY_KEYS[result.reason]]++
+  if (result.reason === 'FOUND' && result.foundVersion !== version) {
+    summary.foundUnderOtherVersion++
   }
 }
 
@@ -201,57 +282,31 @@ const verifyLegacyPdfs = async (logger) => {
     .find({ code: FPTT_CODE })
     .select('agreementNumber')
     .lean()
+  const expectedPdfs = (await Promise.all(grants.map(findExpectedPdf))).filter(
+    Boolean
+  )
 
-  let bucketCheck = null
+  if (expectedPdfs.length > 0) {
+    const bucketCheck = await checkBucket(bucket, deadline)
+    logger.info(`${TAG} bucket check ${JSON.stringify(bucketCheck)}`)
 
-  for (const grant of grants) {
-    const versions = await versionsModel
-      .find({ grant: grant._id })
-      .sort({ createdAt: 1, _id: 1 })
-      .select('status')
-      .lean()
+    await inSequence(expectedPdfs, async (pdf) => {
+      const result =
+        bucketCheck.result === 'NOT_FOUND'
+          ? notFoundResult({ reason: 'ERROR', errorName: 'NoSuchBucket' })
+          : await checkAgreement({ bucket, deadline, ...pdf })
 
-    const acceptedIndex = versions.findLastIndex((v) =>
-      STATUSES_WITH_PDF.has(v.status)
-    )
-    if (acceptedIndex === -1) {
-      continue
-    }
-
-    if (!bucketCheck) {
-      bucketCheck = await checkBucket(bucket, deadline)
-      logger.info(`${TAG} bucket check ${JSON.stringify(bucketCheck)}`)
-    }
-
-    const version = acceptedIndex + 1
-    const result =
-      bucketCheck.result === 'NOT_FOUND'
-        ? notFoundResult({ reason: 'ERROR', errorName: 'NoSuchBucket' })
-        : await checkAgreement({
-            bucket,
-            agreementNumber: grant.agreementNumber,
-            version,
-            versionCount: versions.length,
-            deadline
-          })
-
-    logger.info(
-      `${TAG} result ${JSON.stringify({
-        agreement: maskAgreementNumber(grant.agreementNumber),
-        version,
-        versions: versions.length,
-        status: versions[acceptedIndex].status,
-        ...result
-      })}`
-    )
-
-    summary.expected++
-    if (result.reason === 'FOUND') {
-      summary.found++
-      if (result.foundVersion !== version) summary.foundUnderOtherVersion++
-    } else if (result.reason === 'MISSING') summary.missing++
-    else if (result.reason === 'ACCESS_DENIED') summary.accessDenied++
-    else summary.errors++
+      logger.info(
+        `${TAG} result ${JSON.stringify({
+          agreement: maskAgreementNumber(pdf.agreementNumber),
+          version: pdf.version,
+          versions: pdf.versionCount,
+          status: pdf.status,
+          ...result
+        })}`
+      )
+      addToSummary(summary, result, pdf.version)
+    })
   }
 
   logger.info(`${TAG} summary ${JSON.stringify(summary)}`)
