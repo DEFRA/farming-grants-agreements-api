@@ -30,6 +30,12 @@ vi.mock('#~/api/common/helpers/logging/logger.js', () => ({
   })
 }))
 
+const mockStartLegacyPdfVerification = vi.fn()
+vi.mock('#~/api/common/helpers/verify-legacy-pdfs.js', () => ({
+  startLegacyPdfVerification: (...args) =>
+    mockStartLegacyPdfVerification(...args)
+}))
+
 const mockFeatureFlags = {
   seedDb: false,
   testEndpoints: true,
@@ -108,6 +114,7 @@ describe('#startServer', () => {
       expect(mockHapiLoggerInfo).toHaveBeenCalledWith(
         'Access your backend on http://localhost:3098'
       )
+      expect(mockStartLegacyPdfVerification).toHaveBeenCalledWith(server.logger)
     })
   })
 
