@@ -155,9 +155,14 @@ const headPdf = async ({
   }
 }
 
+// Keep the first failure, but a TIMEOUT wins: the search was cut short, so
+// an earlier failure does not describe the whole search
+const keepFailure = (kept, next) =>
+  next?.errorName === 'TIMEOUT' ? next : (kept ?? next)
+
 /**
  * Try each attempt in order and stop at the first PDF found, keeping the first
- * ACCESS_DENIED or ERROR in case none is found.
+ * ACCESS_DENIED or ERROR (or any TIMEOUT) in case none is found.
  */
 const firstFound = async (attempts, failure = null) => {
   if (attempts.length === 0) {
@@ -165,7 +170,9 @@ const firstFound = async (attempts, failure = null) => {
   }
   const [attempt, ...rest] = attempts
   const outcome = await headPdf(attempt)
-  return outcome.found ?? firstFound(rest, failure ?? outcome.failure)
+  return (
+    outcome.found ?? firstFound(rest, keepFailure(failure, outcome.failure))
+  )
 }
 
 /**

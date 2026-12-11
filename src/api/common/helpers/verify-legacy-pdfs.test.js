@@ -472,6 +472,25 @@ describe('startLegacyPdfVerification', () => {
       expect(summary).toMatchObject({ expected: 1, errors: 1, missing: 0 })
     })
 
+    it('reports ERROR TIMEOUT, not an earlier 403, when later requests time out', async () => {
+      vi.useFakeTimers()
+      givenGrants({ [AGREEMENT]: ['accepted'] })
+      headObject
+        .mockRejectedValueOnce(s3Error('Forbidden', 403))
+        .mockImplementation(hang)
+
+      const running = startLegacyPdfVerification(logger)
+      await vi.advanceTimersByTimeAsync(2 * 30_000)
+      const summary = await running
+
+      expect(headObject).toHaveBeenCalledTimes(3)
+      expect(resultLines(logger)[0]).toMatchObject({
+        reason: 'ERROR',
+        errorName: 'TIMEOUT'
+      })
+      expect(summary).toMatchObject({ errors: 1, accessDenied: 0 })
+    })
+
     it('stops making requests once the 5 minute budget is spent', async () => {
       vi.useFakeTimers()
       givenGrants({ [AGREEMENT]: ['accepted'], [OTHER]: ['accepted'] })
