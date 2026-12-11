@@ -3,11 +3,11 @@ import { Readable } from 'node:stream'
 import { vi } from 'vitest'
 import grantModel from '#~/api/common/models/grant.js'
 import versionsModel from '#~/api/common/models/versions.js'
-import { getPdfStream } from '#~/api/common/helpers/s3-client.js'
+import { getObject } from '#~/api/common/helpers/s3-client.js'
 import { startLegacyPdfVerification } from './verify-legacy-pdfs.js'
 
 vi.mock('#~/api/common/helpers/s3-client.js', () => ({
-  getPdfStream: vi.fn()
+  getObject: vi.fn()
 }))
 vi.mock('#~/api/common/models/grant.js', () => ({
   default: { find: vi.fn() }
@@ -51,6 +51,9 @@ const s3Error = (name, httpStatusCode) =>
     name,
     $metadata: { httpStatusCode }
   })
+
+const noSuchKey = () => s3Error('NoSuchKey', 404)
+const found = () => Promise.resolve({ Body: Readable.from([PDF]) })
 
 const lean = (value) => ({
   select: () => ({ lean: () => Promise.resolve(value) }),
@@ -189,7 +192,7 @@ describe('startLegacyPdfVerification', () => {
       )
       expect(logger.error).not.toHaveBeenCalled()
       expect(grantModel.find).not.toHaveBeenCalled()
-      expect(getPdfStream).not.toHaveBeenCalled()
+      expect(getObject).not.toHaveBeenCalled()
     })
 
     it('does nothing in S3 when there are no frps-private-beta agreements', async () => {
@@ -197,7 +200,7 @@ describe('startLegacyPdfVerification', () => {
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getPdfStream).not.toHaveBeenCalled()
+      expect(getObject).not.toHaveBeenCalled()
       expect(logger.error).not.toHaveBeenCalled()
       expect(summary).toMatchObject({ expected: 0, found: 0 })
     })
@@ -206,18 +209,16 @@ describe('startLegacyPdfVerification', () => {
   describe('verification', () => {
     it('fetches each prefix in turn and stops when found under extended', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getPdfStream
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce(Readable.from([PDF]))
+      getObject.mockRejectedValueOnce(noSuchKey()).mockImplementationOnce(found)
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getPdfStream).toHaveBeenCalledTimes(2)
-      expect(getPdfStream).toHaveBeenNthCalledWith(1, {
+      expect(getObject).toHaveBeenCalledTimes(2)
+      expect(getObject).toHaveBeenNthCalledWith(1, {
         bucket: 'test-bucket',
         key: `base/${AGREEMENT}/1/${AGREEMENT}-1.pdf`
       })
-      expect(getPdfStream).toHaveBeenNthCalledWith(2, {
+      expect(getObject).toHaveBeenNthCalledWith(2, {
         bucket: 'test-bucket',
         key: `extended/${AGREEMENT}/1/${AGREEMENT}-1.pdf`
       })
@@ -237,12 +238,12 @@ describe('startLegacyPdfVerification', () => {
 
     it('reports MISSING when no prefix has the PDF', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getPdfStream.mockResolvedValue(null)
+      getObject.mockRejectedValue(noSuchKey())
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getPdfStream).toHaveBeenCalledTimes(3)
-      expect(getPdfStream).toHaveBeenLastCalledWith({
+      expect(getObject).toHaveBeenCalledTimes(3)
+      expect(getObject).toHaveBeenLastCalledWith({
         bucket: 'test-bucket',
         key: `maximum/${AGREEMENT}/1/${AGREEMENT}-1.pdf`
       })
@@ -257,11 +258,11 @@ describe('startLegacyPdfVerification', () => {
 
     it('reports a 403 as ACCESS_DENIED, separately from MISSING', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getPdfStream.mockRejectedValue(s3Error('AccessDenied', 403))
+      getObject.mockRejectedValue(s3Error('AccessDenied', 403))
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getPdfStream).toHaveBeenCalledTimes(3)
+      expect(getObject).toHaveBeenCalledTimes(3)
       expect(resultLines(logger)[0]).toMatchObject({
         reason: 'ACCESS_DENIED',
         errorName: 'AccessDenied'
@@ -269,9 +270,37 @@ describe('startLegacyPdfVerification', () => {
       expect(summary).toMatchObject({ missing: 0, accessDenied: 1 })
     })
 
+    it('reports a missing bucket as ERROR, not MISSING, although S3 sends a 404', async () => {
+      givenGrants({ [AGREEMENT]: ['accepted'] })
+      getObject.mockRejectedValue(s3Error('NoSuchBucket', 404))
+
+      const summary = await startLegacyPdfVerification(logger)
+
+      expect(resultLines(logger)[0]).toMatchObject({
+        reason: 'ERROR',
+        errorName: 'NoSuchBucket'
+      })
+      expect(summary).toMatchObject({ missing: 0, errors: 1 })
+    })
+
+    it('reports MISSING only when every prefix says NoSuchKey', async () => {
+      givenGrants({ [AGREEMENT]: ['accepted'] })
+      getObject
+        .mockRejectedValueOnce(noSuchKey())
+        .mockRejectedValueOnce(s3Error('NoSuchBucket', 404))
+        .mockRejectedValueOnce(noSuchKey())
+
+      await startLegacyPdfVerification(logger)
+
+      expect(resultLines(logger)[0]).toMatchObject({
+        reason: 'ERROR',
+        errorName: 'NoSuchBucket'
+      })
+    })
+
     it('reports any other S3 error as ERROR', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getPdfStream.mockRejectedValue(s3Error('InternalError', 500))
+      getObject.mockRejectedValue(s3Error('InternalError', 500))
 
       const summary = await startLegacyPdfVerification(logger)
 
@@ -284,9 +313,9 @@ describe('startLegacyPdfVerification', () => {
 
     it('still finds the PDF under a later prefix after an earlier error', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getPdfStream
+      getObject
         .mockRejectedValueOnce(s3Error('InternalError', 500))
-        .mockResolvedValueOnce(Readable.from([PDF]))
+        .mockImplementationOnce(found)
 
       await startLegacyPdfVerification(logger)
 
@@ -301,11 +330,11 @@ describe('startLegacyPdfVerification', () => {
         [AGREEMENT]: ['offered', 'accepted'],
         FPTT999999999: ['offered']
       })
-      getPdfStream
+      getObject
         // version 1 (offered): found under base
-        .mockResolvedValueOnce(Readable.from([PDF]))
+        .mockImplementationOnce(found)
         // version 2 (accepted): found under base
-        .mockResolvedValueOnce(Readable.from([PDF]))
+        .mockImplementationOnce(found)
 
       const summary = await startLegacyPdfVerification(logger)
 
@@ -330,9 +359,7 @@ describe('startLegacyPdfVerification', () => {
         [AGREEMENT]: ['terminated'],
         FPTT999999999: ['accepted', 'terminated']
       })
-      getPdfStream.mockImplementation(() =>
-        Promise.resolve(Readable.from([PDF]))
-      )
+      getObject.mockImplementation(found)
 
       const summary = await startLegacyPdfVerification(logger)
 
@@ -352,8 +379,8 @@ describe('startLegacyPdfVerification', () => {
 
     it('uses opaque ids and never logs agreement numbers', async () => {
       givenGrants({ [AGREEMENT]: ['accepted', 'accepted'] })
-      getPdfStream
-        .mockResolvedValueOnce(Readable.from([PDF]))
+      getObject
+        .mockImplementationOnce(found)
         .mockRejectedValue(s3Error('AccessDenied', 403))
 
       await startLegacyPdfVerification(logger)

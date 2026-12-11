@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { config } from '#~/config/index.js'
 import grantModel from '#~/api/common/models/grant.js'
 import versionsModel from '#~/api/common/models/versions.js'
-import { getPdfStream } from '#~/api/common/helpers/s3-client.js'
+import { getObject } from '#~/api/common/helpers/s3-client.js'
 import { statusCodes } from '#~/api/common/constants/status-codes.js'
 
 // FGP-1378: one-off, PII-free check that each accepted legacy FPTT agreement
@@ -43,11 +43,19 @@ const hashBody = async (body) => {
   return { size, checksum: hash.digest('hex') }
 }
 
-const reasonForError = (err) =>
-  err?.name === 'AccessDenied' ||
-  err?.$metadata?.httpStatusCode === statusCodes.forbidden
-    ? 'ACCESS_DENIED'
-    : 'ERROR'
+// Only NoSuchKey is MISSING: a wrong bucket (NoSuchBucket, also a 404) is an ERROR
+const reasonForError = (err) => {
+  if (err?.name === 'NoSuchKey') {
+    return 'MISSING'
+  }
+  if (
+    err?.name === 'AccessDenied' ||
+    err?.$metadata?.httpStatusCode === statusCodes.forbidden
+  ) {
+    return 'ACCESS_DENIED'
+  }
+  return 'ERROR'
+}
 
 /**
  * Fetch the PDF under each retention prefix and stop at the first one found.
@@ -62,17 +70,17 @@ const checkPdf = async (bucket, agreementNumber, version) => {
 
   for (const prefix of getPrefixes()) {
     try {
-      const body = await getPdfStream({
+      const { Body } = await getObject({
         bucket,
         key: [prefix, agreementNumber, version, filename].join('/')
       })
-      if (body) {
-        return { reason: 'FOUND', prefix, ...(await hashBody(body)) }
-      }
+      return { reason: 'FOUND', prefix, ...(await hashBody(Body)) }
     } catch (err) {
       const reason = reasonForError(err)
       // Keep the first ACCESS_DENIED or ERROR, but carry on to the other prefixes
-      failure ??= { reason, errorName: err?.name ?? 'Error' }
+      if (reason !== 'MISSING') {
+        failure ??= { reason, errorName: err?.name ?? 'Error' }
+      }
     }
   }
 

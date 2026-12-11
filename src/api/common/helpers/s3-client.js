@@ -17,6 +17,15 @@ const s3Client = new S3Client(
       {}
 )
 
+/**
+ * GetObject with the raw S3 error left alone, so callers can tell a missing
+ * key (NoSuchKey) from a missing bucket (NoSuchBucket).
+ * @param {{bucket: string, key: string}} params
+ * @param {{abortSignal?: AbortSignal}} [options]
+ */
+export const getObject = ({ bucket, key }, options = {}) =>
+  s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), options)
+
 export const getPdfStream = async ({ bucket, key }) => {
   try {
     const res = await s3Client.send(

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { getPdfStream } from './s3-client.js'
+import { getObject, getPdfStream } from './s3-client.js'
 import { statusCodes } from '#~/api/common/constants/status-codes.js'
 
 vi.mock('@aws-sdk/client-s3', () => {
@@ -20,6 +20,28 @@ describe('s3-client helper', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     s3ClientInstance = S3Client.prototype
+  })
+
+  describe('getObject', () => {
+    it('sends GetObject with the abort signal and passes S3 errors through', async () => {
+      const error = new Error('NoSuchBucket')
+      error.name = 'NoSuchBucket'
+      error.$metadata = { httpStatusCode: statusCodes.notFound }
+      s3ClientInstance.send.mockRejectedValueOnce(error)
+      const abortSignal = new AbortController().signal
+
+      await expect(getObject({ bucket, key }, { abortSignal })).rejects.toBe(
+        error
+      )
+      expect(GetObjectCommand).toHaveBeenCalledWith({
+        Bucket: bucket,
+        Key: key
+      })
+      expect(s3ClientInstance.send).toHaveBeenCalledWith(
+        expect.any(GetObjectCommand),
+        { abortSignal }
+      )
+    })
   })
 
   describe('getPdfStream', () => {
