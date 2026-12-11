@@ -451,6 +451,12 @@ const config = convict({
       format: STRICT_BOOLEAN_FORMAT,
       default: true,
       env: 'JWT_ENABLED'
+    },
+    verifyLegacyPdfsOnStartup: {
+      doc: 'FGP-1378: after startup, check legacy FPTT agreement PDFs exist in S3 and log PII-free results. Set to false to switch it off',
+      format: STRICT_BOOLEAN_FORMAT,
+      default: true,
+      env: 'VERIFY_LEGACY_PDFS_ON_STARTUP'
     }
   }
 })
