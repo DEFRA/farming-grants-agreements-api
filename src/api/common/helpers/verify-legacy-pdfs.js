@@ -289,9 +289,15 @@ const verifyLegacyPdfs = async (logger) => {
     .find({ code: FPTT_CODE })
     .select('agreementNumber')
     .lean()
-  const expectedPdfs = (await Promise.all(grants.map(findExpectedPdf))).filter(
-    Boolean
-  )
+  // One versions query at a time, so this never competes with live traffic
+  // for the Mongo pool
+  const expectedPdfs = []
+  await inSequence(grants, async (grant) => {
+    const pdf = await findExpectedPdf(grant)
+    if (pdf) {
+      expectedPdfs.push(pdf)
+    }
+  })
 
   if (expectedPdfs.length > 0) {
     const bucketCheck = await checkBucket(bucket, deadline)

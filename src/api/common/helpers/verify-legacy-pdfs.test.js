@@ -194,6 +194,33 @@ describe('startLegacyPdfVerification', () => {
       expect(headObject).not.toHaveBeenCalled()
     })
 
+    it("looks up each agreement's versions one at a time", async () => {
+      const agreements = [AGREEMENT, OTHER, 'FPTT555555555']
+      grantModel.find.mockReturnValue(
+        lean(agreements.map((agreementNumber) => ({ _id: agreementNumber })))
+      )
+      let inFlight = 0
+      let maxInFlight = 0
+      versionsModel.find.mockImplementation(() => ({
+        sort: () => ({
+          select: () => ({
+            lean: async () => {
+              inFlight++
+              maxInFlight = Math.max(maxInFlight, inFlight)
+              await new Promise((resolve) => setImmediate(resolve))
+              inFlight--
+              return [{ status: 'offered' }]
+            }
+          })
+        })
+      }))
+
+      await startLegacyPdfVerification(logger)
+
+      expect(versionsModel.find).toHaveBeenCalledTimes(3)
+      expect(maxInFlight).toBe(1)
+    })
+
     it('does nothing in S3 when there are no accepted frps-private-beta agreements', async () => {
       givenGrants({ [AGREEMENT]: ['offered'] })
 
