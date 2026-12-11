@@ -9,8 +9,10 @@ import { statusCodes } from '#~/api/common/constants/status-codes.js'
 // version has its PDF in S3. Removed with the service (FGP-1707).
 const TAG = 'FGP-1378 legacy PDF verification'
 const FPTT_CODE = 'frps-private-beta'
+// A terminated version was accepted first, so it has a PDF too
+const STATUSES_WITH_PDF = new Set(['accepted', 'terminated'])
 const RULE =
-  'expected = every version with status accepted on a frps-private-beta grant; ' +
+  'expected = every version with status accepted or terminated on a frps-private-beta grant; ' +
   'version number = 1-based position of the version in the grant ordered by createdAt; ' +
   'other positions on the same grant are also probed and logged with expected=false'
 
@@ -118,13 +120,13 @@ const verifyLegacyPdfs = async (logger) => {
       .select('status')
       .lean()
 
-    if (!versions.some((v) => v.status === 'accepted')) {
+    if (!versions.some((v) => STATUSES_WITH_PDF.has(v.status))) {
       continue
     }
 
     for (const [index, { status }] of versions.entries()) {
       const version = index + 1
-      const expected = status === 'accepted'
+      const expected = STATUSES_WITH_PDF.has(status)
       const result = await checkPdf(bucket, grant.agreementNumber, version)
 
       logger.info(

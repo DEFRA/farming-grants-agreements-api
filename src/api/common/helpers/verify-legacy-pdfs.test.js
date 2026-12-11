@@ -325,6 +325,31 @@ describe('startLegacyPdfVerification', () => {
       })
     })
 
+    it('treats terminated versions as expected, since they were accepted first', async () => {
+      givenGrants({
+        [AGREEMENT]: ['terminated'],
+        FPTT999999999: ['accepted', 'terminated']
+      })
+      getPdfStream.mockImplementation(() =>
+        Promise.resolve(Readable.from([PDF]))
+      )
+
+      const summary = await startLegacyPdfVerification(logger)
+
+      expect(
+        resultLines(logger).map(({ id, expected, status }) => [
+          id,
+          expected,
+          status
+        ])
+      ).toEqual([
+        [opaqueId(AGREEMENT, 1), true, 'terminated'],
+        [opaqueId('FPTT999999999', 1), true, 'accepted'],
+        [opaqueId('FPTT999999999', 2), true, 'terminated']
+      ])
+      expect(summary).toMatchObject({ expected: 3, found: 3 })
+    })
+
     it('uses opaque ids and never logs agreement numbers', async () => {
       givenGrants({ [AGREEMENT]: ['accepted', 'accepted'] })
       getPdfStream
