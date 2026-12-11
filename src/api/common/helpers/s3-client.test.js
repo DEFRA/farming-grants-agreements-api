@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { getObject, getPdfStream } from './s3-client.js'
+import {
+  GetObjectCommand,
+  HeadBucketCommand,
+  HeadObjectCommand,
+  S3Client
+} from '@aws-sdk/client-s3'
+import { getPdfStream, headBucket, headObject } from './s3-client.js'
 import { statusCodes } from '#~/api/common/constants/status-codes.js'
 
 vi.mock('@aws-sdk/client-s3', () => {
@@ -8,7 +13,9 @@ vi.mock('@aws-sdk/client-s3', () => {
   S3Client.prototype.send = vi.fn()
   return {
     S3Client,
-    GetObjectCommand: vi.fn()
+    GetObjectCommand: vi.fn(),
+    HeadBucketCommand: vi.fn(),
+    HeadObjectCommand: vi.fn()
   }
 })
 
@@ -22,24 +29,35 @@ describe('s3-client helper', () => {
     s3ClientInstance = S3Client.prototype
   })
 
-  describe('getObject', () => {
-    it('sends GetObject with the abort signal and passes S3 errors through', async () => {
-      const error = new Error('NoSuchBucket')
-      error.name = 'NoSuchBucket'
+  describe('headObject and headBucket', () => {
+    it('sends HeadObject with the abort signal and passes S3 errors through', async () => {
+      const error = new Error('NotFound')
+      error.name = 'NotFound'
       error.$metadata = { httpStatusCode: statusCodes.notFound }
       s3ClientInstance.send.mockRejectedValueOnce(error)
       const abortSignal = new AbortController().signal
 
-      await expect(getObject({ bucket, key }, { abortSignal })).rejects.toBe(
+      await expect(headObject({ bucket, key }, { abortSignal })).rejects.toBe(
         error
       )
-      expect(GetObjectCommand).toHaveBeenCalledWith({
+      expect(HeadObjectCommand).toHaveBeenCalledWith({
         Bucket: bucket,
         Key: key
       })
       expect(s3ClientInstance.send).toHaveBeenCalledWith(
-        expect.any(GetObjectCommand),
+        expect.any(HeadObjectCommand),
         { abortSignal }
+      )
+    })
+
+    it('sends HeadBucket and returns the response', async () => {
+      s3ClientInstance.send.mockResolvedValueOnce({ ok: true })
+
+      await expect(headBucket({ bucket })).resolves.toEqual({ ok: true })
+      expect(HeadBucketCommand).toHaveBeenCalledWith({ Bucket: bucket })
+      expect(s3ClientInstance.send).toHaveBeenCalledWith(
+        expect.any(HeadBucketCommand),
+        {}
       )
     })
   })

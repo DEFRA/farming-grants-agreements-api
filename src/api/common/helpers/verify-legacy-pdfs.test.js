@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
-import { Readable } from 'node:stream'
 import { vi } from 'vitest'
 import grantModel from '#~/api/common/models/grant.js'
 import versionsModel from '#~/api/common/models/versions.js'
-import { getObject } from '#~/api/common/helpers/s3-client.js'
+import { headBucket, headObject } from '#~/api/common/helpers/s3-client.js'
 import { startLegacyPdfVerification } from './verify-legacy-pdfs.js'
 
 vi.mock('#~/api/common/helpers/s3-client.js', () => ({
-  getObject: vi.fn()
+  headBucket: vi.fn(),
+  headObject: vi.fn()
 }))
 vi.mock('#~/api/common/models/grant.js', () => ({
   default: { find: vi.fn() }
@@ -37,8 +37,16 @@ vi.mock('#~/config/index.js', async (importOriginal) => {
 
 const TAG = 'FGP-1378 legacy PDF verification'
 const AGREEMENT = 'FPTT123456789'
-const PDF = Buffer.from('%PDF-1.4 test')
-const PDF_SHA = createHash('sha256').update(PDF).digest('hex')
+const OTHER = 'FPTT999999999'
+const LAST_MODIFIED = new Date('2026-05-01T10:00:00.000Z')
+const EMPTY_SUMMARY = {
+  expected: 0,
+  found: 0,
+  foundUnderOtherVersion: 0,
+  missing: 0,
+  accessDenied: 0,
+  errors: 0
+}
 
 const opaqueId = (agreementNumber, version) =>
   createHash('sha256')
@@ -52,8 +60,12 @@ const s3Error = (name, httpStatusCode) =>
     $metadata: { httpStatusCode }
   })
 
-const noSuchKey = () => s3Error('NoSuchKey', 404)
-const found = () => Promise.resolve({ Body: Readable.from([PDF]) })
+const notFound = () => s3Error('NotFound', 404)
+const found = () =>
+  Promise.resolve({ ContentLength: 1234, LastModified: LAST_MODIFIED })
+const keyFor = (prefix, agreementNumber, version) =>
+  `${prefix}/${agreementNumber}/${version}/${agreementNumber}-${version}.pdf`
+const headedKeys = () => headObject.mock.calls.map(([{ key }]) => key)
 
 const lean = (value) => ({
   select: () => ({ lean: () => Promise.resolve(value) }),
@@ -81,19 +93,23 @@ const givenGrants = (versionsByGrant) => {
 const createLogger = () => ({ info: vi.fn(), error: vi.fn() })
 const loggedText = (logger) =>
   [...logger.info.mock.calls, ...logger.error.mock.calls].flat().join('\n')
-const resultLines = (logger) =>
+const linesTagged = (logger, kind) =>
   logger.info.mock.calls
     .map(([line]) => line)
-    .filter((line) => line.startsWith(`${TAG} result `))
-    .map((line) => JSON.parse(line.slice(`${TAG} result `.length)))
+    .filter((line) => line.startsWith(`${TAG} ${kind} `))
+    .map((line) => JSON.parse(line.slice(`${TAG} ${kind} `.length)))
+const resultLines = (logger) => linesTagged(logger, 'result')
 
 describe('startLegacyPdfVerification', () => {
   let logger
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.useRealTimers()
     mockConfig.verifyLegacyPdfsOnStartup = true
     mockConfig.bucket = 'test-bucket'
+    headBucket.mockResolvedValue({})
+    headObject.mockRejectedValue(notFound())
     logger = createLogger()
   })
 
@@ -149,22 +165,11 @@ describe('startLegacyPdfVerification', () => {
       expect(grantModel.find).toHaveBeenCalledWith({
         code: 'frps-private-beta'
       })
-      expect(logger.info).not.toHaveBeenCalledWith(
-        expect.stringContaining(`${TAG} summary`)
-      )
+      expect(linesTagged(logger, 'summary')).toEqual([])
 
       releaseGrants([])
       await running
-      expect(logger.info).toHaveBeenCalledWith(
-        `${TAG} summary ${JSON.stringify({
-          expected: 0,
-          found: 0,
-          missing: 0,
-          accessDenied: 0,
-          errors: 0,
-          unexpectedFound: 0
-        })}`
-      )
+      expect(linesTagged(logger, 'summary')).toEqual([EMPTY_SUMMARY])
     })
 
     it('catches and logs a failure without the error message', async () => {
@@ -192,115 +197,139 @@ describe('startLegacyPdfVerification', () => {
       )
       expect(logger.error).not.toHaveBeenCalled()
       expect(grantModel.find).not.toHaveBeenCalled()
-      expect(getObject).not.toHaveBeenCalled()
+      expect(headBucket).not.toHaveBeenCalled()
+      expect(headObject).not.toHaveBeenCalled()
     })
 
-    it('does nothing in S3 when there are no frps-private-beta agreements', async () => {
-      givenGrants({})
+    it('does nothing in S3 when there are no accepted frps-private-beta agreements', async () => {
+      givenGrants({ [AGREEMENT]: ['offered'] })
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getObject).not.toHaveBeenCalled()
-      expect(logger.error).not.toHaveBeenCalled()
-      expect(summary).toMatchObject({ expected: 0, found: 0 })
+      expect(headBucket).not.toHaveBeenCalled()
+      expect(headObject).not.toHaveBeenCalled()
+      expect(resultLines(logger)).toEqual([])
+      expect(summary).toEqual(EMPTY_SUMMARY)
     })
   })
 
   describe('verification', () => {
-    it('fetches each prefix in turn and stops when found under extended', async () => {
-      givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject.mockRejectedValueOnce(noSuchKey()).mockImplementationOnce(found)
+    it('heads each prefix for the accepted version and stops when found under extended', async () => {
+      givenGrants({ [AGREEMENT]: ['offered', 'accepted'] })
+      headObject.mockRejectedValueOnce(notFound()).mockImplementationOnce(found)
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getObject).toHaveBeenCalledTimes(2)
-      expect(getObject).toHaveBeenNthCalledWith(1, {
-        bucket: 'test-bucket',
-        key: `base/${AGREEMENT}/1/${AGREEMENT}-1.pdf`
-      })
-      expect(getObject).toHaveBeenNthCalledWith(2, {
-        bucket: 'test-bucket',
-        key: `extended/${AGREEMENT}/1/${AGREEMENT}-1.pdf`
-      })
+      expect(headedKeys()).toEqual([
+        keyFor('base', AGREEMENT, 2),
+        keyFor('extended', AGREEMENT, 2)
+      ])
+      expect(headObject).toHaveBeenCalledWith(
+        { bucket: 'test-bucket', key: keyFor('base', AGREEMENT, 2) },
+        { abortSignal: expect.any(AbortSignal) }
+      )
       expect(resultLines(logger)).toEqual([
         {
-          id: opaqueId(AGREEMENT, 1),
-          expected: true,
+          id: opaqueId(AGREEMENT, 2),
+          version: 2,
+          versions: 2,
           status: 'accepted',
           reason: 'FOUND',
           prefix: 'extended',
-          size: PDF.length,
-          checksum: PDF_SHA
+          foundVersion: 2,
+          size: 1234,
+          lastModified: LAST_MODIFIED.toISOString()
         }
       ])
-      expect(summary).toMatchObject({ expected: 1, found: 1 })
+      expect(summary).toEqual({ ...EMPTY_SUMMARY, expected: 1, found: 1 })
     })
 
-    it('reports MISSING when no prefix has the PDF', async () => {
-      givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject.mockRejectedValue(noSuchKey())
+    it('logs one line per agreement, using the latest accepted or terminated version', async () => {
+      givenGrants({
+        [AGREEMENT]: ['accepted', 'accepted'],
+        [OTHER]: ['accepted', 'terminated', 'offered']
+      })
+      headObject.mockImplementation(found)
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getObject).toHaveBeenCalledTimes(3)
-      expect(getObject).toHaveBeenLastCalledWith({
-        bucket: 'test-bucket',
-        key: `maximum/${AGREEMENT}/1/${AGREEMENT}-1.pdf`
+      expect(
+        resultLines(logger).map(({ id, version, status }) => [
+          id,
+          version,
+          status
+        ])
+      ).toEqual([
+        [opaqueId(AGREEMENT, 2), 2, 'accepted'],
+        [opaqueId(OTHER, 2), 2, 'terminated']
+      ])
+      expect(summary).toMatchObject({ expected: 2, found: 2 })
+    })
+
+    it('tries the other version numbers when the accepted one is not there', async () => {
+      givenGrants({ [AGREEMENT]: ['accepted', 'accepted'] })
+      headObject
+        .mockRejectedValueOnce(notFound())
+        .mockRejectedValueOnce(notFound())
+        .mockRejectedValueOnce(notFound())
+        .mockImplementationOnce(found)
+
+      const summary = await startLegacyPdfVerification(logger)
+
+      expect(headedKeys()).toEqual([
+        keyFor('base', AGREEMENT, 2),
+        keyFor('extended', AGREEMENT, 2),
+        keyFor('maximum', AGREEMENT, 2),
+        keyFor('base', AGREEMENT, 1)
+      ])
+      expect(resultLines(logger)[0]).toMatchObject({
+        id: opaqueId(AGREEMENT, 2),
+        version: 2,
+        reason: 'FOUND',
+        prefix: 'base',
+        foundVersion: 1
       })
+      expect(summary).toMatchObject({
+        expected: 1,
+        found: 1,
+        foundUnderOtherVersion: 1
+      })
+    })
+
+    it('reports MISSING when no prefix and no version number has the PDF', async () => {
+      givenGrants({ [AGREEMENT]: ['offered', 'accepted'] })
+
+      const summary = await startLegacyPdfVerification(logger)
+
+      expect(headObject).toHaveBeenCalledTimes(6)
       expect(resultLines(logger)[0]).toMatchObject({
         reason: 'MISSING',
         prefix: null,
+        foundVersion: null,
         size: null,
-        checksum: null
+        lastModified: null
       })
-      expect(summary).toMatchObject({ expected: 1, found: 0, missing: 1 })
+      expect(resultLines(logger)[0]).not.toHaveProperty('errorName')
+      expect(summary).toEqual({ ...EMPTY_SUMMARY, expected: 1, missing: 1 })
     })
 
     it('reports a 403 as ACCESS_DENIED, separately from MISSING', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject.mockRejectedValue(s3Error('AccessDenied', 403))
+      headObject.mockRejectedValue(s3Error('Forbidden', 403))
 
       const summary = await startLegacyPdfVerification(logger)
 
-      expect(getObject).toHaveBeenCalledTimes(3)
+      expect(headObject).toHaveBeenCalledTimes(3)
       expect(resultLines(logger)[0]).toMatchObject({
         reason: 'ACCESS_DENIED',
-        errorName: 'AccessDenied'
+        errorName: 'Forbidden'
       })
       expect(summary).toMatchObject({ missing: 0, accessDenied: 1 })
     })
 
-    it('reports a missing bucket as ERROR, not MISSING, although S3 sends a 404', async () => {
+    it('reports any other S3 error as ERROR with its name', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject.mockRejectedValue(s3Error('NoSuchBucket', 404))
-
-      const summary = await startLegacyPdfVerification(logger)
-
-      expect(resultLines(logger)[0]).toMatchObject({
-        reason: 'ERROR',
-        errorName: 'NoSuchBucket'
-      })
-      expect(summary).toMatchObject({ missing: 0, errors: 1 })
-    })
-
-    it('reports MISSING only when every prefix says NoSuchKey', async () => {
-      givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject
-        .mockRejectedValueOnce(noSuchKey())
-        .mockRejectedValueOnce(s3Error('NoSuchBucket', 404))
-        .mockRejectedValueOnce(noSuchKey())
-
-      await startLegacyPdfVerification(logger)
-
-      expect(resultLines(logger)[0]).toMatchObject({
-        reason: 'ERROR',
-        errorName: 'NoSuchBucket'
-      })
-    })
-
-    it('reports any other S3 error as ERROR', async () => {
-      givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject.mockRejectedValue(s3Error('InternalError', 500))
+      headObject.mockRejectedValue(s3Error('InternalError', 500))
 
       const summary = await startLegacyPdfVerification(logger)
 
@@ -313,7 +342,7 @@ describe('startLegacyPdfVerification', () => {
 
     it('still finds the PDF under a later prefix after an earlier error', async () => {
       givenGrants({ [AGREEMENT]: ['accepted'] })
-      getObject
+      headObject
         .mockRejectedValueOnce(s3Error('InternalError', 500))
         .mockImplementationOnce(found)
 
@@ -325,72 +354,139 @@ describe('startLegacyPdfVerification', () => {
       })
     })
 
-    it('numbers versions by position, probes non-accepted ones and skips grants with nothing accepted', async () => {
-      givenGrants({
-        [AGREEMENT]: ['offered', 'accepted'],
-        FPTT999999999: ['offered']
-      })
-      getObject
-        // version 1 (offered): found under base
-        .mockImplementationOnce(found)
-        // version 2 (accepted): found under base
-        .mockImplementationOnce(found)
-
-      const summary = await startLegacyPdfVerification(logger)
-
-      expect(
-        resultLines(logger).map(({ id, expected }) => [id, expected])
-      ).toEqual([
-        [opaqueId(AGREEMENT, 1), false],
-        [opaqueId(AGREEMENT, 2), true]
-      ])
-      expect(summary).toEqual({
-        expected: 1,
-        found: 1,
-        missing: 0,
-        accessDenied: 0,
-        errors: 0,
-        unexpectedFound: 1
-      })
-    })
-
-    it('treats terminated versions as expected, since they were accepted first', async () => {
-      givenGrants({
-        [AGREEMENT]: ['terminated'],
-        FPTT999999999: ['accepted', 'terminated']
-      })
-      getObject.mockImplementation(found)
-
-      const summary = await startLegacyPdfVerification(logger)
-
-      expect(
-        resultLines(logger).map(({ id, expected, status }) => [
-          id,
-          expected,
-          status
-        ])
-      ).toEqual([
-        [opaqueId(AGREEMENT, 1), true, 'terminated'],
-        [opaqueId('FPTT999999999', 1), true, 'accepted'],
-        [opaqueId('FPTT999999999', 2), true, 'terminated']
-      ])
-      expect(summary).toMatchObject({ expected: 3, found: 3 })
-    })
-
     it('uses opaque ids and never logs agreement numbers', async () => {
-      givenGrants({ [AGREEMENT]: ['accepted', 'accepted'] })
-      getObject
+      givenGrants({ [AGREEMENT]: ['accepted'], [OTHER]: ['accepted'] })
+      headObject
         .mockImplementationOnce(found)
         .mockRejectedValue(s3Error('AccessDenied', 403))
 
       await startLegacyPdfVerification(logger)
 
       const ids = resultLines(logger).map(({ id }) => id)
-      expect(ids).toEqual([opaqueId(AGREEMENT, 1), opaqueId(AGREEMENT, 2)])
+      expect(ids).toEqual([opaqueId(AGREEMENT, 1), opaqueId(OTHER, 1)])
       ids.forEach((id) => expect(id).toMatch(/^[0-9a-f]{12}$/))
       const logs = loggedText(logger)
       expect(logs).not.toContain(AGREEMENT)
-      expect(logs).not.toContain('123456789')
+      expect(logs).not.toContain(OTHER)
+    })
+  })
+
+  describe('missing bucket', () => {
+    it('reports ERROR NoSuchBucket, not MISSING, when the bucket does not exist', async () => {
+      givenGrants({ [AGREEMENT]: ['accepted'], [OTHER]: ['accepted'] })
+      headBucket.mockRejectedValue(s3Error('NotFound', 404))
+
+      const summary = await startLegacyPdfVerification(logger)
+
+      expect(headBucket).toHaveBeenCalledTimes(1)
+      expect(headBucket).toHaveBeenCalledWith(
+        { bucket: 'test-bucket' },
+        { abortSignal: expect.any(AbortSignal) }
+      )
+      expect(headObject).not.toHaveBeenCalled()
+      expect(linesTagged(logger, 'bucket check')).toEqual([
+        { result: 'NOT_FOUND', errorName: 'NotFound' }
+      ])
+      expect(
+        resultLines(logger).map(({ reason, errorName }) => [reason, errorName])
+      ).toEqual([
+        ['ERROR', 'NoSuchBucket'],
+        ['ERROR', 'NoSuchBucket']
+      ])
+      expect(summary).toMatchObject({ expected: 2, missing: 0, errors: 2 })
+    })
+
+    it('still checks the PDFs when the bucket check is denied', async () => {
+      givenGrants({ [AGREEMENT]: ['accepted'] })
+      headBucket.mockRejectedValue(s3Error('Forbidden', 403))
+      headObject.mockImplementation(found)
+
+      await startLegacyPdfVerification(logger)
+
+      expect(linesTagged(logger, 'bucket check')).toEqual([
+        { result: 'ACCESS_DENIED', errorName: 'Forbidden' }
+      ])
+      expect(resultLines(logger)[0]).toMatchObject({ reason: 'FOUND' })
+    })
+
+    it('reports a NoSuchBucket from HeadObject as ERROR, not MISSING', async () => {
+      givenGrants({ [AGREEMENT]: ['accepted'] })
+      headObject.mockRejectedValue(s3Error('NoSuchBucket', 404))
+
+      await startLegacyPdfVerification(logger)
+
+      expect(resultLines(logger)[0]).toMatchObject({
+        reason: 'ERROR',
+        errorName: 'NoSuchBucket'
+      })
+    })
+  })
+
+  describe('timeouts', () => {
+    const hang = (_params, { abortSignal }) =>
+      new Promise((_resolve, reject) => {
+        abortSignal.addEventListener('abort', () =>
+          reject(new Error('aborted by SDK'))
+        )
+      })
+
+    it('aborts a request after 30 seconds and carries on', async () => {
+      vi.useFakeTimers()
+      givenGrants({ [AGREEMENT]: ['accepted'], [OTHER]: ['accepted'] })
+      headObject.mockImplementationOnce(hang).mockImplementation(found)
+
+      const running = startLegacyPdfVerification(logger)
+      await vi.advanceTimersByTimeAsync(30_000)
+      const summary = await running
+
+      expect(headObject.mock.calls[0][1].abortSignal.aborted).toBe(true)
+      expect(resultLines(logger).map(({ reason }) => reason)).toEqual([
+        'FOUND',
+        'FOUND'
+      ])
+      expect(summary).toMatchObject({ expected: 2, found: 2 })
+    })
+
+    it('reports ERROR TIMEOUT when every request for an agreement times out', async () => {
+      vi.useFakeTimers()
+      givenGrants({ [AGREEMENT]: ['accepted'] })
+      // A request that ignores the abort signal is still given up on
+      headObject.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(resolve, 24 * 60 * 60_000)
+          })
+      )
+
+      const running = startLegacyPdfVerification(logger)
+      await vi.advanceTimersByTimeAsync(3 * 30_000)
+      const summary = await running
+
+      expect(resultLines(logger)[0]).toMatchObject({
+        reason: 'ERROR',
+        errorName: 'TIMEOUT'
+      })
+      expect(summary).toMatchObject({ expected: 1, errors: 1, missing: 0 })
+    })
+
+    it('stops making requests once the 5 minute budget is spent', async () => {
+      vi.useFakeTimers()
+      givenGrants({ [AGREEMENT]: ['accepted'], [OTHER]: ['accepted'] })
+      headObject.mockImplementation(() => {
+        vi.setSystemTime(Date.now() + 6 * 60_000)
+        return Promise.reject(notFound())
+      })
+
+      const summary = await startLegacyPdfVerification(logger)
+
+      expect(headObject).toHaveBeenCalledTimes(1)
+      expect(
+        resultLines(logger).map(({ reason, errorName }) => [reason, errorName])
+      ).toEqual([
+        ['ERROR', 'TIMEOUT'],
+        ['ERROR', 'TIMEOUT']
+      ])
+      expect(summary).toMatchObject({ expected: 2, errors: 2 })
     })
   })
 })

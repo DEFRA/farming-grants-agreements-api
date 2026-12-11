@@ -2,24 +2,26 @@ import { createHash } from 'node:crypto'
 import { config } from '#~/config/index.js'
 import grantModel from '#~/api/common/models/grant.js'
 import versionsModel from '#~/api/common/models/versions.js'
-import { getObject } from '#~/api/common/helpers/s3-client.js'
+import { headBucket, headObject } from '#~/api/common/helpers/s3-client.js'
 import { statusCodes } from '#~/api/common/constants/status-codes.js'
 
 // FGP-1378: one-off, PII-free check that each accepted legacy FPTT agreement
-// version has its PDF in S3. Removed with the service (FGP-1707).
+// has its PDF in S3. Removed with the service (FGP-1707).
 const TAG = 'FGP-1378 legacy PDF verification'
 const FPTT_CODE = 'frps-private-beta'
 // A terminated version was accepted first, so it has a PDF too
 const STATUSES_WITH_PDF = new Set(['accepted', 'terminated'])
+const REQUEST_TIMEOUT_MS = 30_000
+const RUN_BUDGET_MS = 5 * 60_000
 const RULE =
-  'expected = every version with status accepted or terminated on a frps-private-beta grant; ' +
-  'version number = 1-based position of the version in the grant ordered by createdAt; ' +
-  'other positions on the same grant are also probed and logged with expected=false'
+  'one expected PDF per frps-private-beta agreement with an accepted or terminated version; ' +
+  'version number = 1-based position of the latest such version, ordered by createdAt; ' +
+  'HeadObject under base, extended and maximum for that number, then for the other version numbers'
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex')
 
 /**
- * Opaque, non-reversible id for a PDF so log lines carry no agreement number.
+ * Opaque id for a PDF so log lines carry no agreement number.
  * @param {string} agreementNumber
  * @param {number|string} version
  * @returns {string}
@@ -33,19 +35,48 @@ const getPrefixes = () => [
   config.get('files.s3.maximumTermPrefix')
 ]
 
-const hashBody = async (body) => {
-  const hash = createHash('sha256')
-  let size = 0
-  for await (const chunk of body) {
-    hash.update(chunk)
-    size += chunk.length
+const timeoutError = () =>
+  Object.assign(new Error('Timed out'), { name: 'TIMEOUT' })
+
+/**
+ * Run one S3 request, aborting it after REQUEST_TIMEOUT_MS or when the run's
+ * budget is spent, whichever comes first.
+ * @param {number} deadline - when the run's budget ends (ms since epoch)
+ * @param {(options: {abortSignal: AbortSignal}) => Promise<any>} send
+ */
+const withTimeout = async (deadline, send) => {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) {
+    throw timeoutError()
   }
-  return { size, checksum: hash.digest('hex') }
+  const controller = new AbortController()
+  const aborted = new Promise((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(timeoutError()))
+  })
+  const timer = setTimeout(
+    () => controller.abort(),
+    Math.min(REQUEST_TIMEOUT_MS, remaining)
+  )
+  try {
+    return await Promise.race([
+      send({ abortSignal: controller.signal }),
+      aborted
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
-// Only NoSuchKey is MISSING: a wrong bucket (NoSuchBucket, also a 404) is an ERROR
+const isNotFound = (err) =>
+  err?.$metadata?.httpStatusCode === statusCodes.notFound ||
+  ['NotFound', 'NoSuchKey'].includes(err?.name)
+
+// A missing bucket is an ERROR, never MISSING
 const reasonForError = (err) => {
-  if (err?.name === 'NoSuchKey') {
+  if (err?.name === 'NoSuchBucket') {
+    return 'ERROR'
+  }
+  if (isNotFound(err)) {
     return 'MISSING'
   }
   if (
@@ -57,58 +88,107 @@ const reasonForError = (err) => {
   return 'ERROR'
 }
 
+const notFoundResult = (failure) => ({
+  reason: failure?.reason ?? 'MISSING',
+  prefix: null,
+  foundVersion: null,
+  size: null,
+  lastModified: null,
+  ...(failure && { errorName: failure.errorName })
+})
+
 /**
- * Fetch the PDF under each retention prefix and stop at the first one found.
- * @param {string} bucket
- * @param {string} agreementNumber
- * @param {number} version
- * @returns {Promise<{reason: string, prefix: string|null, size: number|null, checksum: string|null, errorName?: string}>}
+ * HeadObject the PDF for the accepted version number under each retention
+ * prefix, then for the agreement's other version numbers, and stop at the
+ * first one found.
+ * @param {object} params
+ * @param {string} params.bucket
+ * @param {string} params.agreementNumber
+ * @param {number} params.version - the accepted version number
+ * @param {number} params.versionCount
+ * @param {number} params.deadline
  */
-const checkPdf = async (bucket, agreementNumber, version) => {
-  const filename = `${agreementNumber}-${version}.pdf`
+const checkAgreement = async ({
+  bucket,
+  agreementNumber,
+  version,
+  versionCount,
+  deadline
+}) => {
+  const others = Array.from({ length: versionCount }, (_v, i) => i + 1).filter(
+    (n) => n !== version
+  )
   let failure = null
 
-  for (const prefix of getPrefixes()) {
-    try {
-      const { Body } = await getObject({
-        bucket,
-        key: [prefix, agreementNumber, version, filename].join('/')
-      })
-      return { reason: 'FOUND', prefix, ...(await hashBody(Body)) }
-    } catch (err) {
-      const reason = reasonForError(err)
-      // Keep the first ACCESS_DENIED or ERROR, but carry on to the other prefixes
-      if (reason !== 'MISSING') {
-        failure ??= { reason, errorName: err?.name ?? 'Error' }
+  for (const candidate of [version, ...others]) {
+    for (const prefix of getPrefixes()) {
+      const key = [
+        prefix,
+        agreementNumber,
+        candidate,
+        `${agreementNumber}-${candidate}.pdf`
+      ].join('/')
+      try {
+        const head = await withTimeout(deadline, (options) =>
+          headObject({ bucket, key }, options)
+        )
+        return {
+          reason: 'FOUND',
+          prefix,
+          foundVersion: candidate,
+          size: head?.ContentLength ?? null,
+          lastModified: head?.LastModified?.toISOString?.() ?? null
+        }
+      } catch (err) {
+        const reason = reasonForError(err)
+        // Keep the first ACCESS_DENIED or ERROR, but carry on looking
+        if (reason !== 'MISSING') {
+          failure ??= { reason, errorName: err?.name ?? 'Error' }
+        }
       }
     }
   }
 
-  return {
-    reason: failure?.reason ?? 'MISSING',
-    prefix: null,
-    size: null,
-    checksum: null,
-    ...(failure && { errorName: failure.errorName })
+  return notFoundResult(failure)
+}
+
+/**
+ * Check the bucket exists, since HeadObject cannot tell a missing bucket from
+ * a missing key. Only a 404 counts as missing: without s3:ListBucket the
+ * service may get a 403 here even though the bucket is there.
+ * @returns {Promise<{result: string, errorName?: string}>}
+ */
+const checkBucket = async (bucket, deadline) => {
+  try {
+    await withTimeout(deadline, (options) => headBucket({ bucket }, options))
+    return { result: 'OK' }
+  } catch (err) {
+    const result =
+      err?.name === 'NoSuchBucket' || isNotFound(err)
+        ? 'NOT_FOUND'
+        : reasonForError(err)
+    return { result, errorName: err?.name ?? 'Error' }
   }
 }
 
 /**
- * Check every legacy FPTT PDF and log one PII-free line per PDF plus a summary.
+ * Check every legacy FPTT agreement's PDF and log one PII-free line per
+ * agreement plus a summary.
  * @param {{info: Function, error: Function}} logger
  * @returns {Promise<object>} the summary
  */
 const verifyLegacyPdfs = async (logger) => {
   const bucket = config.get('files.s3.bucket')
+  const deadline = Date.now() + RUN_BUDGET_MS
   logger.info(`${TAG} started ${JSON.stringify({ rule: RULE })}`)
 
   const summary = {
     expected: 0,
     found: 0,
+    foundUnderOtherVersion: 0,
     missing: 0,
     accessDenied: 0,
-    errors: 0,
-    unexpectedFound: 0
+    errors: 0
   }
 
   if (!bucket) {
@@ -121,6 +201,8 @@ const verifyLegacyPdfs = async (logger) => {
     .select('agreementNumber')
     .lean()
 
+  let bucketCheck = null
+
   for (const grant of grants) {
     const versions = await versionsModel
       .find({ grant: grant._id })
@@ -128,34 +210,47 @@ const verifyLegacyPdfs = async (logger) => {
       .select('status')
       .lean()
 
-    if (!versions.some((v) => STATUSES_WITH_PDF.has(v.status))) {
+    const acceptedIndex = versions.findLastIndex((v) =>
+      STATUSES_WITH_PDF.has(v.status)
+    )
+    if (acceptedIndex === -1) {
       continue
     }
 
-    for (const [index, { status }] of versions.entries()) {
-      const version = index + 1
-      const expected = STATUSES_WITH_PDF.has(status)
-      const result = await checkPdf(bucket, grant.agreementNumber, version)
-
-      logger.info(
-        `${TAG} result ${JSON.stringify({
-          id: opaqueId(grant.agreementNumber, version),
-          expected,
-          status,
-          ...result
-        })}`
-      )
-
-      if (!expected) {
-        summary.unexpectedFound += result.reason === 'FOUND' ? 1 : 0
-        continue
-      }
-      summary.expected++
-      if (result.reason === 'FOUND') summary.found++
-      else if (result.reason === 'MISSING') summary.missing++
-      else if (result.reason === 'ACCESS_DENIED') summary.accessDenied++
-      else summary.errors++
+    if (!bucketCheck) {
+      bucketCheck = await checkBucket(bucket, deadline)
+      logger.info(`${TAG} bucket check ${JSON.stringify(bucketCheck)}`)
     }
+
+    const version = acceptedIndex + 1
+    const result =
+      bucketCheck.result === 'NOT_FOUND'
+        ? notFoundResult({ reason: 'ERROR', errorName: 'NoSuchBucket' })
+        : await checkAgreement({
+            bucket,
+            agreementNumber: grant.agreementNumber,
+            version,
+            versionCount: versions.length,
+            deadline
+          })
+
+    logger.info(
+      `${TAG} result ${JSON.stringify({
+        id: opaqueId(grant.agreementNumber, version),
+        version,
+        versions: versions.length,
+        status: versions[acceptedIndex].status,
+        ...result
+      })}`
+    )
+
+    summary.expected++
+    if (result.reason === 'FOUND') {
+      summary.found++
+      if (result.foundVersion !== version) summary.foundUnderOtherVersion++
+    } else if (result.reason === 'MISSING') summary.missing++
+    else if (result.reason === 'ACCESS_DENIED') summary.accessDenied++
+    else summary.errors++
   }
 
   logger.info(`${TAG} summary ${JSON.stringify(summary)}`)
