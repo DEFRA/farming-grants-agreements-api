@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { vi } from 'vitest'
 import grantModel from '#~/api/common/models/grant.js'
 import versionsModel from '#~/api/common/models/versions.js'
@@ -47,12 +46,6 @@ const EMPTY_SUMMARY = {
   accessDenied: 0,
   errors: 0
 }
-
-const opaqueId = (agreementNumber, version) =>
-  createHash('sha256')
-    .update(`${agreementNumber}:${version}`)
-    .digest('hex')
-    .slice(0, 12)
 
 const s3Error = (name, httpStatusCode) =>
   Object.assign(new Error(`${name} for key containing ${AGREEMENT}`), {
@@ -230,7 +223,7 @@ describe('startLegacyPdfVerification', () => {
       )
       expect(resultLines(logger)).toEqual([
         {
-          id: opaqueId(AGREEMENT, 2),
+          agreement: 'FPTT...6789',
           version: 2,
           versions: 2,
           status: 'accepted',
@@ -254,14 +247,14 @@ describe('startLegacyPdfVerification', () => {
       const summary = await startLegacyPdfVerification(logger)
 
       expect(
-        resultLines(logger).map(({ id, version, status }) => [
-          id,
+        resultLines(logger).map(({ agreement, version, status }) => [
+          agreement,
           version,
           status
         ])
       ).toEqual([
-        [opaqueId(AGREEMENT, 2), 2, 'accepted'],
-        [opaqueId(OTHER, 2), 2, 'terminated']
+        ['FPTT...6789', 2, 'accepted'],
+        ['FPTT...9999', 2, 'terminated']
       ])
       expect(summary).toMatchObject({ expected: 2, found: 2 })
     })
@@ -283,7 +276,7 @@ describe('startLegacyPdfVerification', () => {
         keyFor('base', AGREEMENT, 1)
       ])
       expect(resultLines(logger)[0]).toMatchObject({
-        id: opaqueId(AGREEMENT, 2),
+        agreement: 'FPTT...6789',
         version: 2,
         reason: 'FOUND',
         prefix: 'base',
@@ -354,20 +347,30 @@ describe('startLegacyPdfVerification', () => {
       })
     })
 
-    it('uses opaque ids and never logs agreement numbers', async () => {
-      givenGrants({ [AGREEMENT]: ['accepted'], [OTHER]: ['accepted'] })
+    it('logs masked agreement numbers and never a full one, a key or an error message', async () => {
+      const SFI = 'SFI879400001'
+      givenGrants({
+        [AGREEMENT]: ['accepted'],
+        [OTHER]: ['accepted'],
+        [SFI]: ['accepted']
+      })
       headObject
         .mockImplementationOnce(found)
         .mockRejectedValue(s3Error('AccessDenied', 403))
 
       await startLegacyPdfVerification(logger)
 
-      const ids = resultLines(logger).map(({ id }) => id)
-      expect(ids).toEqual([opaqueId(AGREEMENT, 1), opaqueId(OTHER, 1)])
-      ids.forEach((id) => expect(id).toMatch(/^[0-9a-f]{12}$/))
+      expect(resultLines(logger).map(({ agreement }) => agreement)).toEqual([
+        'FPTT...6789',
+        'FPTT...9999',
+        'SFI...0001'
+      ])
       const logs = loggedText(logger)
-      expect(logs).not.toContain(AGREEMENT)
-      expect(logs).not.toContain(OTHER)
+      for (const agreementNumber of [AGREEMENT, OTHER, SFI]) {
+        expect(logs).not.toContain(agreementNumber)
+      }
+      expect(logs).not.toContain('.pdf')
+      expect(logs).not.toContain('for key containing')
     })
   })
 

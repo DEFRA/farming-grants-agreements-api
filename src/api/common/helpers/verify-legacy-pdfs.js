@@ -1,12 +1,12 @@
-import { createHash } from 'node:crypto'
 import { config } from '#~/config/index.js'
 import grantModel from '#~/api/common/models/grant.js'
 import versionsModel from '#~/api/common/models/versions.js'
 import { headBucket, headObject } from '#~/api/common/helpers/s3-client.js'
 import { statusCodes } from '#~/api/common/constants/status-codes.js'
 
-// FGP-1378: one-off, PII-free check that each accepted legacy FPTT agreement
-// has its PDF in S3. Removed with the service (FGP-1707).
+// FGP-1378: one-off check that each accepted legacy FPTT agreement has its PDF
+// in S3. Logs only a masked agreement number, never the full number, an S3 key
+// or an S3 error message. Removed with the service (FGP-1707).
 const TAG = 'FGP-1378 legacy PDF verification'
 const FPTT_CODE = 'frps-private-beta'
 // A terminated version was accepted first, so it has a PDF too
@@ -18,16 +18,17 @@ const RULE =
   'version number = 1-based position of the latest such version, ordered by createdAt; ' +
   'HeadObject under base, extended and maximum for that number, then for the other version numbers'
 
-const sha256 = (value) => createHash('sha256').update(value).digest('hex')
-
 /**
- * Opaque id for a PDF so log lines carry no agreement number.
+ * Mask an agreement number to its letter prefix and last 4 digits, for
+ * example FPTT...6244, so log lines identify the agreement without carrying
+ * the full number.
  * @param {string} agreementNumber
- * @param {number|string} version
  * @returns {string}
  */
-const opaqueId = (agreementNumber, version) =>
-  sha256(`${agreementNumber}:${version}`).slice(0, 12)
+const maskAgreementNumber = (agreementNumber) => {
+  const match = /^([A-Za-z]*)\d*(\d{4})$/.exec(String(agreementNumber))
+  return match ? `${match[1]}...${match[2]}` : '...'
+}
 
 const getPrefixes = () => [
   config.get('files.s3.baseTermPrefix'),
@@ -236,7 +237,7 @@ const verifyLegacyPdfs = async (logger) => {
 
     logger.info(
       `${TAG} result ${JSON.stringify({
-        id: opaqueId(grant.agreementNumber, version),
+        agreement: maskAgreementNumber(grant.agreementNumber),
         version,
         versions: versions.length,
         status: versions[acceptedIndex].status,
